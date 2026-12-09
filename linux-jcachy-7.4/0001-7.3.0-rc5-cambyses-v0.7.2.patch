@@ -9,10 +9,10 @@ Subject: [PATCH] 7.3.0-rc5-cambyses-v0.7.2
  2 files changed, 243 insertions(+), 14 deletions(-)
 
 diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
-index 57360f5cdd..ba09ba57ea 100644
+index 7b3a1eb6da..2a6e96e05b 100644
 --- a/kernel/sched/fair.c
 +++ b/kernel/sched/fair.c
-@@ -10743,6 +10743,12 @@ enum migration_type {
+@@ -10752,6 +10752,12 @@ enum migration_type {
  #define LBF_ACTIVE_LB	0x10
  #define LBF_LLC_PINNED	0x20
  #define LBF_ACTIVE_LB_LLC	0x40
@@ -25,7 +25,7 @@ index 57360f5cdd..ba09ba57ea 100644
  
  struct lb_env {
  	struct sched_domain	*sd;
-@@ -11432,6 +11438,103 @@ static struct task_struct *detach_one_task(struct lb_env *env)
+@@ -11441,6 +11447,103 @@ static struct task_struct *detach_one_task(struct lb_env *env)
  	return NULL;
  }
  
@@ -129,7 +129,7 @@ index 57360f5cdd..ba09ba57ea 100644
  /*
   * detach_tasks() -- tries to detach up to imbalance load/util/tasks from
   * busiest_rq, as part of a balancing operation within domain "sd".
-@@ -11441,8 +11544,10 @@ static struct task_struct *detach_one_task(struct lb_env *env)
+@@ -11450,8 +11553,10 @@ static struct task_struct *detach_one_task(struct lb_env *env)
  static int detach_tasks(struct lb_env *env)
  {
  	struct list_head *tasks = &env->src_rq->cfs_tasks;
@@ -141,7 +141,7 @@ index 57360f5cdd..ba09ba57ea 100644
  	int detached = 0;
  
  	lockdep_assert_rq_held(env->src_rq);
-@@ -11459,27 +11564,49 @@ static int detach_tasks(struct lb_env *env)
+@@ -11468,27 +11573,49 @@ static int detach_tasks(struct lb_env *env)
  	if (env->imbalance <= 0)
  		return 0;
  
@@ -195,7 +195,7 @@ index 57360f5cdd..ba09ba57ea 100644
  
  		if (!can_migrate_task(p, env))
  			goto next;
-@@ -11499,13 +11626,8 @@ static int detach_tasks(struct lb_env *env)
+@@ -11508,13 +11635,8 @@ static int detach_tasks(struct lb_env *env)
  			    load < 16 && !env->sd->nr_balance_failed)
  				goto next;
  
@@ -211,7 +211,7 @@ index 57360f5cdd..ba09ba57ea 100644
  				goto next;
  
  			env->imbalance -= load;
-@@ -11514,7 +11636,7 @@ static int detach_tasks(struct lb_env *env)
+@@ -11523,7 +11645,7 @@ static int detach_tasks(struct lb_env *env)
  		case migrate_util:
  			util = task_util_est(p);
  
@@ -220,7 +220,7 @@ index 57360f5cdd..ba09ba57ea 100644
  				goto next;
  
  			env->imbalance -= util;
-@@ -11540,6 +11662,7 @@ static int detach_tasks(struct lb_env *env)
+@@ -11549,6 +11671,7 @@ static int detach_tasks(struct lb_env *env)
  		detach_task(p, env);
  		list_add(&p->se.group_node, &env->tasks);
  
@@ -228,7 +228,7 @@ index 57360f5cdd..ba09ba57ea 100644
  		detached++;
  
  #ifdef CONFIG_PREEMPTION
-@@ -11564,9 +11687,64 @@ static int detach_tasks(struct lb_env *env)
+@@ -11573,9 +11696,64 @@ static int detach_tasks(struct lb_env *env)
  		if (p->sched_task_hot)
  			schedstat_inc(p->stats.nr_failed_migrations_hot);
  
@@ -294,7 +294,7 @@ index 57360f5cdd..ba09ba57ea 100644
  	/*
  	 * Right now, this is one of only two places we collect this stat
  	 * so we can safely collect detach_one_task() stats here rather
-@@ -14003,6 +14181,7 @@ static int sched_balance_rq(int this_cpu, struct rq *this_rq,
+@@ -14050,6 +14228,7 @@ static int sched_balance_rq(int this_cpu, struct rq *this_rq,
  			env.dst_rq	 = cpu_rq(env.new_dst_cpu);
  			env.dst_cpu	 = env.new_dst_cpu;
  			env.flags	&= ~LBF_DST_PINNED;
@@ -303,7 +303,7 @@ index 57360f5cdd..ba09ba57ea 100644
  			env.loop_break	 = SCHED_NR_MIGRATE_BREAK;
  
 diff --git a/kernel/sched/features.h b/kernel/sched/features.h
-index 8f0dee8fc4..16cc9a48b9 100644
+index 5b8bda55cb..7e6d3fe4cb 100644
 --- a/kernel/sched/features.h
 +++ b/kernel/sched/features.h
 @@ -131,6 +131,56 @@ SCHED_FEAT(RT_RUNTIME_SHARE, false)

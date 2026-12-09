@@ -24,7 +24,7 @@ index b67636b28c..062ee0211c 100644
  KBUILD_CPPFLAGS	+= $(CLANG_FLAGS)
  export CLANG_FLAGS
 diff --git a/scripts/Makefile.warn b/scripts/Makefile.warn
-index 35af7d6c6d..6a23860d74 100644
+index 03b677bdbb..0cc07dc773 100644
 --- a/scripts/Makefile.warn
 +++ b/scripts/Makefile.warn
 @@ -13,7 +13,6 @@ KBUILD_CFLAGS += -Wundef
@@ -43,7 +43,7 @@ index 35af7d6c6d..6a23860d74 100644
 -KBUILD_CFLAGS += -Werror=incompatible-pointer-types
 -
  # Require designated initializers for all marked structures
- KBUILD_CFLAGS += $(call cc-option,-Werror=designated-init)
+ KBUILD_CFLAGS += $(CONFIG_CC_OPT_WERROR_DESIGNATED_INIT)
  
 -- 
 2.55.0

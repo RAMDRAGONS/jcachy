@@ -1,0 +1,105 @@
+
+cpufreq: Deprioritize secondary SMT siblings in ITMT core rankings
+
+By default, CPPC and HWP firmware report identical highest_perf rankings
+for both SMT siblings of the same physical core. Override the ranking
+passed to sched_set_itmt_core_prio() in both amd-pstate and intel_pstate
+so that the secondary SMT sibling (any CPU not first in its sibling
+cpumask) receives a lower priority than its primary sibling.
+
+Use architecture-appropriate offsets to match each vendor's firmware
+ranking scale and account for Clear Linux's ITMT power_ratio scaling
+(244/256 by default; 0128-itmt_epb-use-epb-to-scale-itmt.patch):
+
+ Topology              Offset  Primary Range  SMT Range        Effect
+ -----------------------------------------------------------------------------
+ Single-CCD AMD        -50     196 .. 166     146 .. 116       All physical
+ (Ryzen 7 9800X3D)                                             cores first
+
+ Dual-CCD AMD          -50     216 .. 166     166 .. 116       Prefer fast CCD
+ (Ryzen 9 9950X/X3D)                                           physical + LLC
+
+ Multi-CCD AMD         -50     241 .. 166     191 .. 116       Intra-CCD SMT
+ (Threadripper 9960X)                                          sep + L3 local
+
+ Intel Hybrid          -42     P: ~55..80     P-SMT: ~13..38   P > E > P-SMT
+ (HWP / CPPC scale)            E: ~40..50     No E-core SMT    above floor 1
+
+ - AMD (-50): Tuned between 42 (too narrow for multi-CCD separation) and
+   59 (drops top-CCD SMT threads below baseline CCDs). Subtracting 50 places
+   single-CCD physical cores first, prioritizes top-die physical cores on
+   dual- and multi-CCD chips, and keeps the fastest CCD's SMT siblings
+   (171..191 raw, 162..182 scaled) above baseline CCDs (166 raw, 158 scaled)
+   to preserve L3 cache locality.
+
+ - Intel (-42): Places P-core SMT siblings below idle physical E-cores while
+   keeping primary P-cores at the top, remaining safely above the minimum
+   floor of 1 on both CPPC (0-255) and narrower HWP ratio scales.
+
+This patch depends on two Clear Linux patches found in CachyMod 0200.
+ - 0128-itmt_epb-use-epb-to-scale-itmt.patch
+ - 0130-itmt2-ADL-fixes.patch
+
+Assisted-by: Gemini LLM
+Signed-off-by: Mario Roy <>
+
+diff -uarp a/drivers/cpufreq/amd-pstate.c b/drivers/cpufreq/amd-pstate.c
+--- a/drivers/cpufreq/amd-pstate.c
++++ b/drivers/cpufreq/amd-pstate.c
+@@ -957,6 +957,15 @@ static void amd_perf_ctl_reset(unsigned int cpu)
+ 
+ #define CPPC_MAX_PERF	U8_MAX
+ 
++static int amd_pstate_smt_prio(int prio, unsigned int cpu)
++{
++	/* Deprioritize the secondary SMT sibling. */
++	if (cpu != cpumask_first(topology_sibling_cpumask(cpu)))
++		return max(1, prio - 50);
++
++	return prio;
++}
++
+ static void amd_pstate_init_prefcore(struct amd_cpudata *cpudata)
+ {
+ 	/* user disabled or not detected */
+@@ -973,7 +982,8 @@ static void amd_pstate_init_prefcore(struct amd_cpudata *cpudata)
+ 	cpudata->hw_prefcore = true;
+ 
+ 	/* Priorities must be initialized before ITMT support can be toggled on. */
+-	sched_set_itmt_core_prio((int)READ_ONCE(cpudata->prefcore_ranking), cpudata->cpu);
++	sched_set_itmt_core_prio(amd_pstate_smt_prio((int)READ_ONCE(cpudata->prefcore_ranking),
++				 cpudata->cpu), cpudata->cpu);
+ }
+ 
+ bool amd_pstate_cas_active(void)
+@@ -1055,8 +1065,11 @@ static void amd_pstate_update_limits(struct cpufreq_policy *policy)
+ 		WRITE_ONCE(cpudata->prefcore_ranking, cur_high);
+ 
+ 		if (cur_high < CPPC_MAX_PERF) {
+-			sched_set_itmt_core_prio((int)cur_high, cpu);
+-			sched_update_asym_prefer_cpu(cpu, prev_high, cur_high);
++			int adj_cur = amd_pstate_smt_prio((int)cur_high, cpu);
++			int adj_prev = amd_pstate_smt_prio((int)prev_high, cpu);
++
++			sched_set_itmt_core_prio(adj_cur, cpu);
++			sched_update_asym_prefer_cpu(cpu, adj_prev, adj_cur);
+ 		}
+ 	}
+ }
+diff -uarp a/drivers/cpufreq/intel_pstate.c b/drivers/cpufreq/intel_pstate.c
+--- a/drivers/cpufreq/intel_pstate.c
++++ b/drivers/cpufreq/intel_pstate.c
+@@ -383,6 +383,10 @@ static void intel_pstate_set_itmt_prio(int cpu)
+ 	 */
+ 	if (cppc_perf.highest_perf == 0xff)
+ 		cppc_perf.highest_perf = HWP_HIGHEST_PERF(READ_ONCE(all_cpu_data[cpu]->hwp_cap_cached));
++
++	/* Deprioritize the secondary SMT sibling. */
++	if (cpu != cpumask_first(topology_sibling_cpumask(cpu)))
++		cppc_perf.highest_perf = max_t(int, 1, (int)cppc_perf.highest_perf - 42);
+  
+ 	/*
+ 	 * The priorities can be set regardless of whether or not
+-- 
+2.53.0
+

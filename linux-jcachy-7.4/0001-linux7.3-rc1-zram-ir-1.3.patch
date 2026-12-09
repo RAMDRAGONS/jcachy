@@ -4,11 +4,11 @@ Date: Tue, 8 Sep 2026 01:07:30 +0900
 Subject: [PATCH] linux7.3-rc1-zram-ir-1.3
 
 ---
- drivers/block/zram/zram_drv.c | 88 ++++++++++++++++++++++++++++-------
- 1 file changed, 70 insertions(+), 18 deletions(-)
+ drivers/block/zram/zram_drv.c | 102 +++++++++++++++++++++++++++-------
+ 1 file changed, 83 insertions(+), 19 deletions(-)
 
 diff --git a/drivers/block/zram/zram_drv.c b/drivers/block/zram/zram_drv.c
-index a9b3bb1d3b..ae0307f76d 100644
+index 9593c14a1f..7d80995861 100644
 --- a/drivers/block/zram/zram_drv.c
 +++ b/drivers/block/zram/zram_drv.c
 @@ -57,6 +57,23 @@ static size_t huge_class_size;
@@ -35,7 +35,7 @@ index a9b3bb1d3b..ae0307f76d 100644
  static void slot_free(struct zram *zram, unsigned long index);
  
  /*
-@@ -2252,7 +2269,7 @@ static int write_same_filled_page(struct zram *zram, unsigned long fill,
+@@ -2255,7 +2272,7 @@ static int write_same_filled_page(struct zram *zram, unsigned long fill,
  }
  
  static int write_incompressible_page(struct zram *zram, struct page *page,
@@ -44,7 +44,7 @@ index a9b3bb1d3b..ae0307f76d 100644
  {
  	unsigned long handle;
  	void *src;
-@@ -2280,8 +2297,11 @@ static int write_incompressible_page(struct zram *zram, struct page *page,
+@@ -2283,8 +2300,11 @@ static int write_incompressible_page(struct zram *zram, struct page *page,
  	slot_lock(zram, index);
  	slot_free(zram, index);
  	set_slot_flag(zram, index, ZRAM_HUGE);
@@ -53,15 +53,15 @@ index a9b3bb1d3b..ae0307f76d 100644
  	set_slot_handle(zram, index, handle);
  	set_slot_size(zram, index, PAGE_SIZE);
 +	set_slot_comp_priority(zram, index, prio);
+ 	mark_slot_accessed(zram, index);
  	slot_unlock(zram, index);
  
- 	atomic64_add(PAGE_SIZE, &zram->stats.compr_data_size);
-@@ -2299,9 +2319,13 @@ static int zram_write_page(struct zram *zram, struct page *page,
+@@ -2303,9 +2323,13 @@ static int zram_write_page(struct zram *zram, struct page *page,
  	unsigned long handle;
  	unsigned int comp_len;
  	void *mem;
--	struct zcomp_strm *zstrm;
-+	struct zcomp_strm *zstrm = NULL;
+-	struct zcomp_cstrm *zstrm;
++	struct zcomp_cstrm *zstrm = NULL;
  	unsigned long element;
  	bool same_filled;
 +	u8 prio, prio_max = ZRAM_MAX_COMPS, last_prio = ZRAM_PRIMARY_COMP;
@@ -71,11 +71,11 @@ index a9b3bb1d3b..ae0307f76d 100644
  
  	mem = kmap_local_page(page);
  	same_filled = page_same_filled(mem, &element);
-@@ -2309,50 +2333,65 @@ static int zram_write_page(struct zram *zram, struct page *page,
+@@ -2313,44 +2337,56 @@ static int zram_write_page(struct zram *zram, struct page *page,
  	if (same_filled)
  		return write_same_filled_page(zram, element, index);
  
--	zstrm = zcomp_stream_get(zram->comps[ZRAM_PRIMARY_COMP]);
+-	zstrm = zcomp_cstrm_get(zram->comps[ZRAM_PRIMARY_COMP]);
 -	mem = kmap_local_page(page);
 -	ret = zcomp_compress(zram->comps[ZRAM_PRIMARY_COMP], zstrm,
 -			     mem, &comp_len);
@@ -85,7 +85,7 @@ index a9b3bb1d3b..ae0307f76d 100644
 +			continue;
 +		last_prio = prio;
 +
-+		zstrm = zcomp_stream_get(zram->comps[prio]);
++		zstrm = zcomp_cstrm_get(zram->comps[prio]);
 +		mem = kmap_local_page(page);
 +		ret = zcomp_compress(zram->comps[prio], zstrm,
 +				     mem, &comp_len);
@@ -100,14 +100,14 @@ index a9b3bb1d3b..ae0307f76d 100644
 +			break;
  
 -	if (unlikely(ret)) {
- 		zcomp_stream_put(zstrm);
+ 		zcomp_cstrm_put(zstrm);
 -		pr_err("Compression failed! err=%d\n", ret);
 -		return ret;
 +		zstrm = NULL;
  	}
  
 -	if (comp_len >= huge_class_size) {
--		zcomp_stream_put(zstrm);
+-		zcomp_cstrm_put(zstrm);
 -		return write_incompressible_page(zram, page, index);
 +	if (!zstrm) {
 +		ret = write_incompressible_page(zram, page, index, last_prio,
@@ -119,14 +119,14 @@ index a9b3bb1d3b..ae0307f76d 100644
  			   GFP_NOIO | __GFP_NOWARN |
  			   __GFP_HIGHMEM | __GFP_MOVABLE, page_to_nid(page));
  	if (IS_ERR_VALUE(handle)) {
--		zcomp_stream_put(zstrm);
+-		zcomp_cstrm_put(zstrm);
 -		return PTR_ERR((void *)handle);
 +		ret = PTR_ERR((void *)handle);
 +		goto out;
  	}
  
  	if (!zram_can_store_page(zram)) {
--		zcomp_stream_put(zstrm);
+-		zcomp_cstrm_put(zstrm);
  		zs_free(zram->mem_pool, handle);
 -		return -ENOMEM;
 +		ret = -ENOMEM;
@@ -134,26 +134,53 @@ index a9b3bb1d3b..ae0307f76d 100644
  	}
  
  	zs_obj_write(zram->mem_pool, handle, zstrm->buffer, comp_len);
--	zcomp_stream_put(zstrm);
+-	zcomp_cstrm_put(zstrm);
  
  	slot_lock(zram, index);
  	slot_free(zram, index);
  	set_slot_handle(zram, index, handle);
  	set_slot_size(zram, index, comp_len);
 +	set_slot_comp_priority(zram, index, prio);
+ 	mark_slot_accessed(zram, index);
  	slot_unlock(zram, index);
  
- 	/* Update stats */
+@@ -2358,6 +2394,9 @@ static int zram_write_page(struct zram *zram, struct page *page,
  	atomic64_inc(&zram->stats.pages_stored);
  	atomic64_add(comp_len, &zram->stats.compr_data_size);
  
 +out:
 +	if (zstrm)
-+		zcomp_stream_put(zstrm);
++		zcomp_cstrm_put(zstrm);
  	return ret;
  }
  
-@@ -3310,6 +3349,15 @@ static int __init zram_init(void)
+@@ -2916,12 +2955,24 @@ static ssize_t disksize_store(struct device *dev, struct device_attribute *attr,
+ 		return -ENOMEM;
+ 
+ 	for (prio = ZRAM_PRIMARY_COMP; prio < ZRAM_MAX_COMPS; prio++) {
++		bool recomp = prio != ZRAM_PRIMARY_COMP;
++
+ 		if (!zram->comp_algs[prio])
+ 			continue;
+ 
++#ifdef CONFIG_ZRAM_MULTI_COMP
++		/*
++		 * Immediate recompression compresses with this algorithm on
++		 * every CPU's write path, so a single shared stream would
++		 * serialize all of them behind one mutex.
++		 */
++		if (prio <= READ_ONCE(sysctl_zram_recomp_immediate))
++			recomp = false;
++#endif //CONFIG_ZRAM_MULTI_COMP
++
+ 		comp = zcomp_create(zram->comp_algs[prio],
+ 				    &zram->params[prio],
+-				    prio != ZRAM_PRIMARY_COMP);
++				    recomp);
+ 		if (IS_ERR(comp)) {
+ 			pr_err("Cannot initialise %s compressing backend\n",
+ 			       zram->comp_algs[prio]);
+@@ -3315,6 +3366,15 @@ static int __init zram_init(void)
  		num_devices--;
  	}
  
@@ -169,7 +196,7 @@ index a9b3bb1d3b..ae0307f76d 100644
  	return 0;
  
  out_error:
-@@ -3319,6 +3367,10 @@ static int __init zram_init(void)
+@@ -3324,6 +3384,10 @@ static int __init zram_init(void)
  
  static void __exit zram_exit(void)
  {

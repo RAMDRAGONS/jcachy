@@ -1,0 +1,1080 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Judas Drekonym <77771385+RAMDRAGONS@users.noreply.github.com>
+Date: Fri, 04 Dec 2026 07:50:14 -0500
+Subject: [PATCH] HID: nintendo: support Switch 2 controllers over Bluetooth LE
+
+Switch 2 controllers were only supported over USB. Over Bluetooth LE they
+talk GATT, which BlueZ's switch2 plugin bridges to a uhid device: commands
+and their replies, input and rumble use reports of their own, and the GATT
+steps of the setup and the pairing key go through feature reports.
+
+Set the controllers up the way the console does over Bluetooth: send
+commands 0x07 and 0x16 around the usual first ones, then pair. Pairing
+exchanges the host's and the controller's addresses, agrees on a key from
+a random value from each side, checks the controller's AES confirmation
+of a challenge, and hands the key to BlueZ to encrypt later reconnections.
+Controllers that BlueZ already has a key for skip pairing. If pairing
+fails, the controller is still set up and BlueZ is told, so that a
+pending Pair() can fail.
+
+Report the Joy-Con 2 mouse sensor as a separate pointer device, and
+enable it with the feature mask consoles use for Joy-Cons. Report the
+Pro Controller 2's headset jack as SW_HEADPHONE_INSERT and
+SW_MICROPHONE_INSERT, over USB and Bluetooth.
+
+The setup, pairing, and report layouts were compared with the console's
+firmware. On hardware, the left Joy-Con 2 was tested over Bluetooth:
+pairing, reconnecting with the stored key, buttons, stick, motion, the
+mouse sensor and short weak rumble. The Pro Controller 2 was tested over
+Bluetooth for input and the headset jack, and over USB for the headset
+jack. The right Joy-Con 2, the GameCube controller and Pro Controller 2
+rumble over Bluetooth weren't tested, nor was the report of a failed
+pairing.
+---
+ drivers/hid/Kconfig        |   5 +-
+ drivers/hid/hid-nintendo.c | 707 +++++++++++++++++++++++++++++++++++--
+ drivers/hid/hid-nintendo.h |   3 +
+ 3 files changed, 691 insertions(+), 24 deletions(-)
+
+diff --git a/drivers/hid/Kconfig b/drivers/hid/Kconfig
+index d835645c61..31bf4595c1 100644
+--- a/drivers/hid/Kconfig
++++ b/drivers/hid/Kconfig
+@@ -871,6 +871,7 @@ config HID_NINTENDO
+ 	depends on NEW_LEDS
+ 	depends on LEDS_CLASS
+ 	depends on USB_HID
++	select CRYPTO_LIB_AES
+ 	select POWER_SUPPLY
+ 	help
+ 	Adds support for the Nintendo Switch Joy-Cons, NSO, Pro Controller, as
+@@ -878,8 +879,8 @@ config HID_NINTENDO
+ 	controllers. All Switch controllers support bluetooth, and the Pro
+ 	Controller also supports its USB mode. This also includes support for
+ 	the Nintendo Switch Online Controllers which include the NES, Genesis,
+-	SNES, and N64 controllers. Switch 2 controllers currently only support
+-	USB mode.
++	SNES, and N64 controllers. Switch 2 controllers connect over USB, or
++	over Bluetooth LE through BlueZ's switch2 plugin.
+ 
+ 	To compile this driver as a module, choose M here: the
+ 	module will be called hid-nintendo.
+diff --git a/drivers/hid/hid-nintendo.c b/drivers/hid/hid-nintendo.c
+index 3f8f9286b1..962e013ed6 100644
+--- a/drivers/hid/hid-nintendo.c
++++ b/drivers/hid/hid-nintendo.c
+@@ -34,10 +34,14 @@
+ 
+ #include "hid-ids.h"
+ #include "hid-nintendo.h"
++#include <crypto/aes.h>
++#include <crypto/utils.h>
+ #include <linux/unaligned.h>
+ #include <linux/delay.h>
+ #include <linux/device.h>
+ #include <linux/devm-helpers.h>
++#include <linux/hex.h>
++#include <linux/if_ether.h>
+ #include <linux/kernel.h>
+ #include <linux/hid.h>
+ #include <linux/idr.h>
+@@ -47,6 +51,7 @@
+ #include <linux/math64.h>
+ #include <linux/module.h>
+ #include <linux/power_supply.h>
++#include <linux/random.h>
+ #include <linux/spinlock.h>
+ #include <linux/usb.h>
+ #include "usbhid/usbhid.h"
+@@ -3168,6 +3173,14 @@ static int joycon_suspend(struct hid_device *hdev, pm_message_t message)
+ #define NS2_STATUS_OFFSET_JC	9
+ #define NS2_STATUS_HIGH_TEMP	BIT(7)
+ 
++/* Offset of the Joy-Cons' mouse sensor motion in their native reports, including the report ID */
++#define NS2_MOUSE_OFFSET_JC	10
++
++/* Offset of the Pro Controller's headset state in its native report, including the report ID */
++#define NS2_HEADSET_OFFSET	14
++#define NS2_HEADSET_PLUGGED	BIT(0)
++#define NS2_HEADSET_MIC		BIT(1)
++
+ /*
+  * Offsets of the IMU data's length in the native reports, including the report
+  * ID. The data follows it, and its length depends on its format, but there's
+@@ -3216,6 +3229,35 @@ static int joycon_suspend(struct hid_device *hdev, pm_message_t message)
+ #define NS2_FEATURE_RUMBLE	BIT(5)
+ #define NS2_FEATURE_MAGNETO	BIT(7)
+ 
++/*
++ * Bluetooth LE links go through a BlueZ plugin that maps each GATT
++ * characteristic to a uhid report. Input reports carry a notification's value
++ * after the report ID. Output reports are written with their first byte, the
++ * report ID, replaced by 0, which is the report ID byte consoles write.
++ * The native input and rumble reports keep their USB report IDs. Commands are
++ * written to the rumble and command characteristic, and their replies come
++ * from its reply characteristic, both under NS2_BT_REPORT_COMMAND.
++ */
++#define NS2_BT_REPORT_COMMAND	0x10
++/* Replies from the basic command reply characteristic, which have no prefix */
++#define NS2_BT_REPORT_REPLY	0x11
++/*
++ * Feature reports for the parts of the setup that happen in GATT rather than
++ * over the command channel: writing the input characteristic's report rate
++ * descriptor, enabling its notifications, reading whether the host has stored
++ * a key for the controller, storing the key that pairing produces, and telling
++ * the host that pairing failed.
++ */
++#define NS2_BT_REPORT_INPUT_RATE	0x20
++#define NS2_BT_REPORT_INPUT_ENABLE	0x21
++#define NS2_BT_REPORT_BONDED	0x22
++#define NS2_BT_REPORT_STORE_KEY	0x23
++#define NS2_BT_REPORT_PAIRING_FAILED	0x24
++/* Rumble writes without a command are zero padded to this size */
++#define NS2_BT_RUMBLE_SIZE	42
++/* The value consoles write to the report rate descriptor */
++#define NS2_BT_INPUT_RATE	0x0085
++
+ enum switch2_subcmd_flash {
+ 	NS2_SUBCMD_FLASH_READ_BLOCK = 0x01,
+ 	NS2_SUBCMD_FLASH_WRITE_BLOCK = 0x02,
+@@ -3268,6 +3310,13 @@ enum switch2_subcmd_fw_info {
+ 	NS2_SUBCMD_FW_INFO_GET = 0x1,
+ };
+ 
++enum switch2_subcmd_bt_pair {
++	NS2_SUBCMD_BT_PAIR_ADDRESSES = 0x1,
++	NS2_SUBCMD_BT_PAIR_CONFIRM = 0x2,
++	NS2_SUBCMD_BT_PAIR_FINISH = 0x3,
++	NS2_SUBCMD_BT_PAIR_KEYS = 0x4,
++};
++
+ enum switch2_ctlr_type {
+ 	NS2_CTLR_TYPE_JCL = 0x00,
+ 	NS2_CTLR_TYPE_JCR = 0x01,
+@@ -3284,8 +3333,15 @@ enum switch2_report_id {
+ };
+ 
+ enum switch2_init_step {
++	NS2_INIT_BT_CMD07,
+ 	NS2_INIT_READ_SERIAL,
+ 	NS2_INIT_GET_FIRMWARE_INFO,
++	NS2_INIT_BT_CMD16,
++	NS2_INIT_BT_PAIR_ADDRESSES,
++	NS2_INIT_BT_PAIR_KEYS,
++	NS2_INIT_BT_PAIR_CONFIRM,
++	NS2_INIT_BT_PAIR_STORE,
++	NS2_INIT_BT_PAIR_FINISH,
+ 	NS2_INIT_READ_DEVICE_INFO,
+ 	NS2_INIT_READ_PRIMARY_MODEL,
+ 	NS2_INIT_READ_SECONDARY_MODEL,
+@@ -3418,6 +3474,12 @@ struct switch2_controller {
+ 	bool gyro_bias_valid;
+ 	bool accel_reference_valid;
+ 
++	struct input_dev __rcu *mouse_input;
++	char mouse_name[80];
++
++	/* Bluetooth links have no separate configuration interface */
++	struct switch2_bt *bt;
++
+ 	uint32_t player_id;
+ 	struct led_classdev *leds;
+ 
+@@ -3657,10 +3719,6 @@ static const uint8_t switch2_init_cmd_data[] = {
+ 
+ static const uint8_t switch2_one_data[] = { 0x01, 0x00, 0x00, 0x00 };
+ 
+-static const uint8_t switch2_feature_mask[] = {
+-	NS2_FEATURE_BUTTONS | NS2_FEATURE_ANALOG | NS2_FEATURE_IMU | NS2_FEATURE_RUMBLE,
+-	0x00, 0x00, 0x00
+-};
+ 
+ static int switch2_init_controller(struct switch2_controller *ns2);
+ 
+@@ -3678,6 +3736,17 @@ static inline bool switch2_ctlr_is_joycon(enum switch2_ctlr_type type)
+ 	return type == NS2_CTLR_TYPE_JCL || type == NS2_CTLR_TYPE_JCR;
+ }
+ 
++/* The same mask is both selected and enabled */
++static uint32_t switch2_feature_bits(struct switch2_controller *ns2)
++{
++	uint32_t features = NS2_FEATURE_BUTTONS | NS2_FEATURE_ANALOG | NS2_FEATURE_IMU |
++		NS2_FEATURE_RUMBLE;
++
++	if (switch2_ctlr_is_joycon(ns2->ctlr_type))
++		features |= NS2_FEATURE_MOUSE;
++	return features;
++}
++
+ static struct switch2_controller *switch2_get_controller(const char *phys)
+ {
+ 	struct switch2_controller *ns2;
+@@ -3708,20 +3777,25 @@ static void switch2_controller_put(struct switch2_controller *ns2)
+ {
+ 	struct input_dev *input;
+ 	struct input_dev *imu;
++	struct input_dev *mouse;
+ 
+ 	mutex_lock(&ns2->lock);
+ 	rcu_read_lock();
+ 	input = rcu_dereference(ns2->input);
+ 	imu = rcu_dereference(ns2->imu_input);
++	mouse = rcu_dereference(ns2->mouse_input);
+ 	rcu_read_unlock();
+ 
+ 	rcu_assign_pointer(ns2->input, NULL);
+ 	rcu_assign_pointer(ns2->imu_input, NULL);
++	rcu_assign_pointer(ns2->mouse_input, NULL);
+ 	synchronize_rcu();
+ 
+ 	ns2->init_step = 0;
+ 	mutex_unlock(&ns2->lock);
+ 
++	if (mouse)
++		input_unregister_device(mouse);
+ 	if (imu)
+ 		input_unregister_device(imu);
+ 	if (input)
+@@ -3926,7 +4000,8 @@ static void switch2_rumble_work(struct work_struct *work)
+ 	if (!ns2->hdev) {
+ 		cancel_delayed_work(&ns2->rumble_work);
+ 	} else {
+-		ret = hid_hw_output_report(ns2->hdev, ns2->rumble_buffer, 64);
++		ret = hid_hw_output_report(ns2->hdev, ns2->rumble_buffer,
++			ns2->bt ? NS2_BT_RUMBLE_SIZE : 64);
+ 		/*
+ 		 * Don't log on ENODEV, ESHUTDOWN, or EPROTO, which can happen
+ 		 * mid-hotplug. Also cancel any further work on ENODEV or
+@@ -4180,6 +4255,48 @@ static int switch2_init_imu(struct switch2_controller *ns2)
+ 	return 0;
+ }
+ 
++/*
++ * Consoles pass the sensor's motion on to games as it is, so only the motion
++ * is reported. Clicks are left to the controller's buttons.
++ */
++static int switch2_init_mouse(struct switch2_controller *ns2)
++{
++	struct hid_device *hdev = ns2->hdev;
++	struct input_dev *mouse;
++	int ret;
++
++	mouse = input_allocate_device();
++	if (!mouse)
++		return -ENOMEM;
++
++	snprintf(ns2->mouse_name, sizeof(ns2->mouse_name), "%s (Mouse)", ns2->name);
++	input_set_drvdata(mouse, ns2);
++	mouse->open = switch2_input_ref;
++	mouse->close = switch2_input_deref;
++	mouse->dev.parent = &hdev->dev;
++	mouse->id.bustype = hdev->bus;
++	mouse->id.vendor = hdev->vendor;
++	mouse->id.product = hdev->product;
++	mouse->id.version = hdev->version;
++	mouse->uniq = ns2->serial;
++	mouse->name = ns2->mouse_name;
++	mouse->phys = hdev->phys;
++
++	input_set_capability(mouse, EV_REL, REL_X);
++	input_set_capability(mouse, EV_REL, REL_Y);
++	__set_bit(INPUT_PROP_POINTER, mouse->propbit);
++
++	ret = input_register_device(mouse);
++	if (ret < 0) {
++		input_free_device(mouse);
++		return ret;
++	}
++
++	rcu_assign_pointer(ns2->mouse_input, mouse);
++
++	return 0;
++}
++
+ static int switch2_init_input(struct switch2_controller *ns2)
+ {
+ 	struct input_dev *input;
+@@ -4247,6 +4364,8 @@ static int switch2_init_input(struct switch2_controller *ns2)
+ 		input_set_abs_params(input, ABS_HAT0X, -1, 1, 0, 0);
+ 		input_set_abs_params(input, ABS_HAT0Y, -1, 1, 0, 0);
+ 		switch2_config_buttons(input, ns2_procon_mappings);
++		input_set_capability(input, EV_SW, SW_HEADPHONE_INSERT);
++		input_set_capability(input, EV_SW, SW_MICROPHONE_INSERT);
+ 		break;
+ 	default:
+ 		input_free_device(input);
+@@ -4331,6 +4450,12 @@ static int switch2_init_input(struct switch2_controller *ns2)
+ 			hid_warn(hdev, "Failed to register IMU; ret=%d\n", ret);
+ 	}
+ 
++	if (switch2_ctlr_is_joycon(ns2->ctlr_type)) {
++		ret = switch2_init_mouse(ns2);
++		if (ret < 0)
++			hid_warn(hdev, "Failed to register mouse; ret=%d\n", ret);
++	}
++
+ 	rcu_assign_pointer(ns2->input, input);
+ 	synchronize_rcu();
+ 
+@@ -5104,6 +5229,431 @@ static void switch2_check_status(struct switch2_controller *ns2, uint8_t status)
+ 	ns2->high_temp = high_temp;
+ }
+ 
++struct switch2_bt_message {
++	struct list_head entry;
++	size_t length;
++	uint8_t data[];
++};
++
++struct switch2_bt {
++	struct switch2_cfg_intf cfg;
++	struct hid_device *hdev;
++	/* Bytes before the command header in writes and in replies */
++	size_t command_offset;
++	size_t reply_offset;
++
++	spinlock_t lock;
++	struct list_head replies;
++	struct work_struct reply_work;
++	bool shutdown;
++
++	/* Addresses as they're sent, least significant byte first */
++	uint8_t host_address[ETH_ALEN];
++	uint8_t address[ETH_ALEN];
++	uint8_t host_key[16];
++	uint8_t ltk[16];
++	uint8_t challenge[16];
++};
++
++/*
++ * A command is written after the rumble data, which is zeros when there's
++ * none to send. Replies have a prefix of the same length as consoles skip.
++ */
++static void switch2_bt_offsets(struct switch2_bt *bt, uint16_t product)
++{
++	switch (product) {
++	case USB_DEVICE_ID_NINTENDO_NS2_JOYCONL:
++		bt->command_offset = 17;
++		bt->reply_offset = 14;
++		break;
++	case USB_DEVICE_ID_NINTENDO_NS2_JOYCONR:
++		bt->command_offset = 17;
++		bt->reply_offset = 15;
++		break;
++	case USB_DEVICE_ID_NINTENDO_NS2_GCCON:
++		bt->command_offset = 5;
++		bt->reply_offset = 14;
++		break;
++	default:
++		bt->command_offset = 33;
++		bt->reply_offset = 14;
++		break;
++	}
++}
++
++static int switch2_bt_send_command(enum switch2_cmd command, uint8_t subcommand,
++	const void *message, size_t length, struct switch2_cfg_intf *intf)
++{
++	struct switch2_bt *bt = container_of(intf, struct switch2_bt, cfg);
++	struct switch2_cmd_header header = {
++		command, NS2_DIR_OUT | NS2_FLAG_OK, NS2_TRANS_BT, subcommand, 0, length
++	};
++	size_t size = bt->command_offset + sizeof(header) + length;
++	uint8_t *buffer;
++	int ret;
++
++	if (length > U8_MAX)
++		return -EINVAL;
++
++	buffer = kzalloc(size, GFP_KERNEL);
++	if (!buffer)
++		return -ENOMEM;
++
++	buffer[0] = NS2_BT_REPORT_COMMAND;
++	memcpy(&buffer[bt->command_offset], &header, sizeof(header));
++	if (length)
++		memcpy(&buffer[bt->command_offset + sizeof(header)], message, length);
++
++	print_hex_dump_debug("sending cmd: ", DUMP_PREFIX_OFFSET, 16, 1,
++		&buffer[bt->command_offset], sizeof(header) + length, false);
++
++	ret = hid_hw_output_report(bt->hdev, buffer, size);
++	kfree(buffer);
++	return ret < 0 ? ret : 0;
++}
++
++static int switch2_bt_set_feature(struct switch2_bt *bt, uint8_t id, const void *data, size_t size)
++{
++	uint8_t *buffer;
++	int ret;
++
++	buffer = kmalloc(size + 1, GFP_KERNEL);
++	if (!buffer)
++		return -ENOMEM;
++	buffer[0] = id;
++	memcpy(&buffer[1], data, size);
++	ret = hid_hw_raw_request(bt->hdev, id, buffer, size + 1, HID_FEATURE_REPORT,
++		HID_REQ_SET_REPORT);
++	kfree_sensitive(buffer);
++	return ret < 0 ? ret : 0;
++}
++
++/* Consoles write the report rate descriptor first, then enable notifications */
++static int switch2_bt_enable_input(struct switch2_bt *bt)
++{
++	__le16 rate = cpu_to_le16(NS2_BT_INPUT_RATE);
++	int ret;
++
++	ret = switch2_bt_set_feature(bt, NS2_BT_REPORT_INPUT_RATE, &rate, sizeof(rate));
++	if (ret < 0)
++		return ret;
++	return switch2_bt_set_feature(bt, NS2_BT_REPORT_INPUT_ENABLE, NULL, 0);
++}
++
++static int switch2_bt_is_bonded(struct switch2_bt *bt)
++{
++	uint8_t *buffer;
++	int ret;
++
++	buffer = kzalloc(2, GFP_KERNEL);
++	if (!buffer)
++		return -ENOMEM;
++	ret = hid_hw_raw_request(bt->hdev, NS2_BT_REPORT_BONDED, buffer, 2, HID_FEATURE_REPORT,
++		HID_REQ_GET_REPORT);
++	if (ret >= 0)
++		ret = ret >= 2 && buffer[1];
++	kfree(buffer);
++	return ret;
++}
++
++static int switch2_bt_send_pairing(struct switch2_bt *bt, uint8_t subcommand,
++	const void *data, size_t size)
++{
++	/* Each request starts with a zero */
++	uint8_t message[1 + 1 + ETH_ALEN] = { 0 };
++
++	if (size > sizeof(message) - 1)
++		return -EINVAL;
++	memcpy(&message[1], data, size);
++	return switch2_bt_send_command(NS2_CMD_BT_PAIR, subcommand, message, size + 1, &bt->cfg);
++}
++
++static int switch2_bt_send_pairing_key(struct switch2_bt *bt, uint8_t subcommand,
++	const uint8_t key[16])
++{
++	uint8_t message[17] = { 0 };
++	int ret;
++
++	memcpy(&message[1], key, 16);
++	ret = switch2_bt_send_command(NS2_CMD_BT_PAIR, subcommand, message, sizeof(message),
++		&bt->cfg);
++	memzero_explicit(message, sizeof(message));
++	return ret;
++}
++
++static void switch2_bt_reverse(uint8_t *out, const uint8_t *in, size_t size)
++{
++	size_t i;
++
++	for (i = 0; i < size; i++)
++		out[i] = in[size - 1 - i];
++}
++
++/* The controller encrypts the challenge with the key, both in reverse byte order */
++static void switch2_bt_confirm_value(const uint8_t ltk[16], const uint8_t challenge[16],
++	uint8_t out[16])
++{
++	struct aes_enckey key;
++	uint8_t raw_key[16];
++	uint8_t block[16];
++
++	switch2_bt_reverse(raw_key, ltk, sizeof(raw_key));
++	switch2_bt_reverse(block, challenge, sizeof(block));
++	aes_prepareenckey(&key, raw_key, sizeof(raw_key));
++	aes_encrypt(&key, out, block);
++	memzero_explicit(&key, sizeof(key));
++	memzero_explicit(raw_key, sizeof(raw_key));
++}
++
++/* Pairing is only needed to reconnect, so a controller that fails it is still set up */
++static void switch2_bt_pairing_end(struct switch2_controller *ns2)
++{
++	struct switch2_bt *bt = ns2->bt;
++
++	memzero_explicit(bt->host_key, sizeof(bt->host_key));
++	memzero_explicit(bt->ltk, sizeof(bt->ltk));
++	ns2->init_retries = 0;
++	ns2->init_step = NS2_INIT_READ_DEVICE_INFO;
++}
++
++/* Lets BlueZ fail a pending Pair() instead of waiting for a key */
++static void switch2_bt_report_pairing_failed(struct switch2_bt *bt)
++{
++	static const uint8_t failed;
++
++	switch2_bt_set_feature(bt, NS2_BT_REPORT_PAIRING_FAILED, &failed, sizeof(failed));
++}
++
++static void switch2_bt_pairing_failed(struct switch2_controller *ns2, const char *reason)
++{
++	hid_warn(ns2->hdev, "Pairing failed, the controller won't reconnect on its own: %s\n",
++		reason);
++	switch2_bt_pairing_end(ns2);
++	switch2_bt_report_pairing_failed(ns2->bt);
++}
++
++static void switch2_bt_handle_pairing(struct switch2_controller *ns2, uint8_t subcommand,
++	const uint8_t *message, size_t length)
++{
++	struct switch2_bt *bt = ns2->bt;
++	uint8_t controller_key[16] = { 0 };
++	uint8_t expected[16];
++	int i;
++
++	switch (subcommand) {
++	case NS2_SUBCMD_BT_PAIR_ADDRESSES:
++		if (ns2->init_step != NS2_INIT_BT_PAIR_ADDRESSES)
++			break;
++		if (length < 3 + ETH_ALEN || message[0] != 1 || !message[2] ||
++		    memcmp(&message[3], bt->address, ETH_ALEN)) {
++			switch2_bt_pairing_failed(ns2, "unexpected controller address");
++			break;
++		}
++		switch2_init_step_done(ns2, NS2_INIT_BT_PAIR_ADDRESSES);
++		break;
++	case NS2_SUBCMD_BT_PAIR_KEYS:
++		if (ns2->init_step != NS2_INIT_BT_PAIR_KEYS)
++			break;
++		/* Consoles take a missing controller key as zeros */
++		if (length >= 1 + sizeof(controller_key) && message[0] == 1)
++			memcpy(controller_key, &message[1], sizeof(controller_key));
++		for (i = 0; i < sizeof(bt->ltk); i++)
++			bt->ltk[i] = bt->host_key[i] ^ controller_key[i];
++		memzero_explicit(bt->host_key, sizeof(bt->host_key));
++		memzero_explicit(controller_key, sizeof(controller_key));
++		switch2_init_step_done(ns2, NS2_INIT_BT_PAIR_KEYS);
++		break;
++	case NS2_SUBCMD_BT_PAIR_CONFIRM:
++		if (ns2->init_step != NS2_INIT_BT_PAIR_CONFIRM)
++			break;
++		switch2_bt_confirm_value(bt->ltk, bt->challenge, expected);
++		if (length < 1 + sizeof(expected) || message[0] != 1 ||
++		    crypto_memneq(&message[1], expected, sizeof(expected))) {
++			switch2_bt_pairing_failed(ns2, "wrong key confirmation");
++			break;
++		}
++		switch2_init_step_done(ns2, NS2_INIT_BT_PAIR_CONFIRM);
++		break;
++	case NS2_SUBCMD_BT_PAIR_FINISH:
++		if (ns2->init_step != NS2_INIT_BT_PAIR_FINISH)
++			break;
++		switch2_bt_pairing_end(ns2);
++		break;
++	default:
++		break;
++	}
++}
++
++static int switch2_bt_init_pairing(struct switch2_controller *ns2)
++{
++	struct switch2_bt *bt = ns2->bt;
++	uint8_t addresses[1 + ETH_ALEN];
++	int ret;
++
++	switch (ns2->init_step) {
++	case NS2_INIT_BT_PAIR_ADDRESSES:
++		ret = switch2_bt_is_bonded(bt);
++		if (ret < 0) {
++			switch2_bt_pairing_failed(ns2, "no reply from BlueZ");
++			return 0;
++		}
++		if (ret) {
++			switch2_bt_pairing_end(ns2);
++			return 0;
++		}
++		addresses[0] = 1;
++		memcpy(&addresses[1], bt->host_address, ETH_ALEN);
++		return switch2_bt_send_pairing(bt, NS2_SUBCMD_BT_PAIR_ADDRESSES,
++			addresses, sizeof(addresses));
++	case NS2_INIT_BT_PAIR_KEYS:
++		get_random_bytes(bt->host_key, sizeof(bt->host_key));
++		return switch2_bt_send_pairing_key(bt, NS2_SUBCMD_BT_PAIR_KEYS, bt->host_key);
++	case NS2_INIT_BT_PAIR_CONFIRM:
++		get_random_bytes(bt->challenge, sizeof(bt->challenge));
++		return switch2_bt_send_pairing_key(bt, NS2_SUBCMD_BT_PAIR_CONFIRM,
++			bt->challenge);
++	case NS2_INIT_BT_PAIR_STORE:
++		/* Consoles store the key before telling the controller to keep it */
++		ret = switch2_bt_set_feature(bt, NS2_BT_REPORT_STORE_KEY, bt->ltk,
++			sizeof(bt->ltk));
++		if (ret < 0) {
++			switch2_bt_pairing_failed(ns2, "BlueZ didn't store the key");
++			return 0;
++		}
++		memzero_explicit(bt->ltk, sizeof(bt->ltk));
++		switch2_init_step_done(ns2, NS2_INIT_BT_PAIR_STORE);
++		return 0;
++	case NS2_INIT_BT_PAIR_FINISH:
++		return switch2_bt_send_pairing(bt, NS2_SUBCMD_BT_PAIR_FINISH, NULL, 0);
++	default:
++		return -EINVAL;
++	}
++}
++
++static void switch2_bt_shutdown(struct switch2_cfg_intf *intf)
++{
++	struct switch2_bt *bt = container_of(intf, struct switch2_bt, cfg);
++
++	/* The reply work takes the controller's lock, which is held here */
++	spin_lock_irq(&bt->lock);
++	bt->shutdown = true;
++	spin_unlock_irq(&bt->lock);
++}
++
++static void switch2_bt_reply_work(struct work_struct *work)
++{
++	struct switch2_bt *bt = container_of(work, struct switch2_bt, reply_work);
++	struct switch2_bt_message *message;
++	struct switch2_controller *ns2;
++
++	for (;;) {
++		spin_lock_irq(&bt->lock);
++		message = list_first_entry_or_null(&bt->replies, struct switch2_bt_message, entry);
++		if (message)
++			list_del(&message->entry);
++		ns2 = bt->shutdown ? NULL : READ_ONCE(bt->cfg.parent);
++		spin_unlock_irq(&bt->lock);
++
++		if (!message)
++			break;
++		if (ns2)
++			switch2_receive_command(ns2, message->data, message->length);
++		kfree(message);
++	}
++}
++
++static void switch2_bt_queue_reply(struct switch2_bt *bt, const uint8_t *data, int size,
++	size_t prefix)
++{
++	struct switch2_bt_message *message;
++	unsigned long flags;
++
++	/* Skip the report ID and the prefix */
++	if (size < 1 + prefix + sizeof(struct switch2_cmd_header))
++		return;
++	size -= 1 + prefix;
++	data += 1 + prefix;
++
++	message = kmalloc(struct_size(message, data, size), GFP_ATOMIC);
++	if (!message)
++		return;
++	message->length = size;
++	memcpy(message->data, data, size);
++
++	spin_lock_irqsave(&bt->lock, flags);
++	if (bt->shutdown) {
++		spin_unlock_irqrestore(&bt->lock, flags);
++		kfree(message);
++		return;
++	}
++	list_add_tail(&message->entry, &bt->replies);
++	spin_unlock_irqrestore(&bt->lock, flags);
++
++	schedule_work(&bt->reply_work);
++}
++
++static void switch2_bt_free(struct switch2_bt *bt)
++{
++	struct switch2_bt_message *message, *next;
++
++	cancel_work_sync(&bt->reply_work);
++	list_for_each_entry_safe(message, next, &bt->replies, entry) {
++		list_del(&message->entry);
++		kfree(message);
++	}
++	kfree_sensitive(bt);
++}
++
++static struct switch2_bt *switch2_bt_create(struct hid_device *hdev)
++{
++	struct switch2_bt *bt;
++	uint8_t host_address[ETH_ALEN];
++	uint8_t address[ETH_ALEN];
++
++	/* The adapter's and the controller's addresses, as uhid devices from BlueZ have */
++	if (!mac_pton(hdev->phys, host_address) || !mac_pton(hdev->uniq, address))
++		return ERR_PTR(-EINVAL);
++
++	bt = kzalloc_obj(*bt);
++	if (!bt)
++		return ERR_PTR(-ENOMEM);
++
++	switch2_bt_reverse(bt->host_address, host_address, ETH_ALEN);
++	switch2_bt_reverse(bt->address, address, ETH_ALEN);
++
++	bt->hdev = hdev;
++	bt->cfg.dev = &hdev->dev;
++	bt->cfg.send_command = switch2_bt_send_command;
++	bt->cfg.shutdown = switch2_bt_shutdown;
++	switch2_bt_offsets(bt, hdev->product);
++	spin_lock_init(&bt->lock);
++	INIT_LIST_HEAD(&bt->replies);
++	INIT_WORK(&bt->reply_work, switch2_bt_reply_work);
++	return bt;
++}
++
++static void switch2_report_mouse(struct switch2_controller *ns2, const uint8_t *data)
++{
++	struct input_dev *mouse = rcu_dereference(ns2->mouse_input);
++	int16_t dx = get_unaligned_le16(&data[0]);
++	int16_t dy = get_unaligned_le16(&data[2]);
++
++	if (!mouse || (!dx && !dy))
++		return;
++
++	input_report_rel(mouse, REL_X, dx);
++	input_report_rel(mouse, REL_Y, dy);
++	input_sync(mouse);
++}
++
++static void switch2_report_headset(struct input_dev *input, uint8_t state)
++{
++	bool plugged = state & NS2_HEADSET_PLUGGED;
++
++	input_report_switch(input, SW_HEADPHONE_INSERT, plugged);
++	input_report_switch(input, SW_MICROPHONE_INSERT, plugged && (state & NS2_HEADSET_MIC));
++}
++
+ static int switch2_event(struct hid_device *hdev, struct hid_report *report, uint8_t *raw_data,
+ 	int size)
+ {
+@@ -5113,6 +5663,12 @@ static int switch2_event(struct hid_device *hdev, struct hid_report *report, uin
+ 	if (report->type != HID_INPUT_REPORT)
+ 		return 0;
+ 
++	if (ns2->bt && (report->id == NS2_BT_REPORT_COMMAND || report->id == NS2_BT_REPORT_REPLY)) {
++		switch2_bt_queue_reply(ns2->bt, raw_data, size,
++			report->id == NS2_BT_REPORT_COMMAND ? ns2->bt->reply_offset : 0);
++		return 0;
++	}
++
+ 	if (size < 15)
+ 		return -EINVAL;
+ 
+@@ -5193,6 +5749,7 @@ static int switch2_event(struct hid_device *hdev, struct hid_report *report, uin
+ 		switch2_report_buttons(input, &raw_data[3], ns2_procon_mappings);
+ 		switch2_report_stick(input, &ns2->sticks[0], ABS_X, ABS_Y, &raw_data[6]);
+ 		switch2_report_stick(input, &ns2->sticks[1], ABS_RX, ABS_RY, &raw_data[9]);
++		switch2_report_headset(input, raw_data[NS2_HEADSET_OFFSET]);
+ 		break;
+ 	default:
+ 		return -EINVAL;
+@@ -5207,6 +5764,9 @@ static int switch2_event(struct hid_device *hdev, struct hid_report *report, uin
+ 		switch2_check_status(ns2,
+ 			raw_data[is_joycon ? NS2_STATUS_OFFSET_JC : NS2_STATUS_OFFSET]);
+ 
++		if (is_joycon)
++			switch2_report_mouse(ns2, &raw_data[NS2_MOUSE_OFFSET_JC]);
++
+ 		if (size > offset + NS2_IMU_DATA_SIZE && raw_data[offset])
+ 			switch2_report_imu(ns2, &raw_data[offset + 1]);
+ 	}
+@@ -5308,12 +5868,20 @@ int switch2_init_controller(struct switch2_controller *ns2)
+ 		if (ns2->init_retries == NS2_MAX_INIT_RETRIES + 1) {
+ 			dev_err(ns2->cfg->dev, "Failed to configure controller\n");
+ 			ns2->init_retries++;
++			if (ns2->bt && ns2->init_step <= NS2_INIT_BT_PAIR_STORE)
++				switch2_bt_report_pairing_failed(ns2->bt);
+ 		}
+ 		return -EIO;
+ 	}
+ 
+ 	ns2->init_retries++;
+ 	switch (ns2->init_step) {
++	case NS2_INIT_BT_CMD07:
++		if (!ns2->bt) {
++			switch2_init_step_done(ns2, ns2->init_step);
++			return switch2_init_controller(ns2);
++		}
++		return ns2->cfg->send_command(NS2_CMD_BT_07, 1, NULL, 0, ns2->cfg);
+ 	case NS2_INIT_READ_SERIAL:
+ 		/*
+ 		 * This can outlive a controller if its input device is still
+@@ -5335,6 +5903,31 @@ int switch2_init_controller(struct switch2_controller *ns2)
+ 	case NS2_INIT_GET_FIRMWARE_INFO:
+ 		return ns2->cfg->send_command(NS2_CMD_FW_INFO, NS2_SUBCMD_FW_INFO_GET,
+ 			NULL, 0, ns2->cfg);
++	case NS2_INIT_BT_CMD16:
++		if (!ns2->bt) {
++			switch2_init_step_done(ns2, ns2->init_step);
++			return switch2_init_controller(ns2);
++		}
++		return ns2->cfg->send_command(NS2_CMD_BT_16, 1, NULL, 0, ns2->cfg);
++	case NS2_INIT_BT_PAIR_ADDRESSES:
++	case NS2_INIT_BT_PAIR_KEYS:
++	case NS2_INIT_BT_PAIR_CONFIRM:
++	case NS2_INIT_BT_PAIR_STORE:
++	case NS2_INIT_BT_PAIR_FINISH:
++	{
++		enum switch2_init_step step = ns2->init_step;
++		int ret;
++
++		if (!ns2->bt) {
++			ns2->init_retries = 0;
++			ns2->init_step = NS2_INIT_READ_DEVICE_INFO;
++			return switch2_init_controller(ns2);
++		}
++		ret = switch2_bt_init_pairing(ns2);
++		if (ret < 0 || ns2->init_step == step)
++			return ret;
++		return switch2_init_controller(ns2);
++	}
+ 	case NS2_INIT_READ_DEVICE_INFO:
+ 		return switch2_read_flash(ns2, NS2_FLASH_ADDR_DEVICE_INFO,
+ 			NS2_FLASH_SIZE_DEVICE_INFO);
+@@ -5385,8 +5978,12 @@ int switch2_init_controller(struct switch2_controller *ns2)
+ 		return switch2_read_flash(ns2, NS2_FLASH_ADDR_RUMBLE_PARAMS,
+ 			NS2_FLASH_SIZE_RUMBLE_PARAMS);
+ 	case NS2_INIT_SET_FEATURE_MASK:
++	{
++		__le32 mask = cpu_to_le32(switch2_feature_bits(ns2));
++
+ 		return ns2->cfg->send_command(NS2_CMD_FEATSEL, NS2_SUBCMD_FEATSEL_SET_MASK,
+-			switch2_feature_mask, sizeof(switch2_feature_mask), ns2->cfg);
++			&mask, sizeof(mask), ns2->cfg);
++	}
+ 	case NS2_INIT_GET_IMU_CONFIG:
+ 		return ns2->cfg->send_command(NS2_CMD_IMU, NS2_SUBCMD_IMU_GET_CONFIG,
+ 			NULL, 0, ns2->cfg);
+@@ -5413,8 +6010,7 @@ int switch2_init_controller(struct switch2_controller *ns2)
+ 			(ns2->imu_fifo_ctrl & ~NS2_IMU_FIFO_MODE_MASK) |
+ 			NS2_IMU_FIFO_CONTINUOUS, 2);
+ 	case NS2_INIT_ENABLE_FEATURES:
+-		return switch2_features_enable(ns2, NS2_FEATURE_BUTTONS |
+-			NS2_FEATURE_ANALOG | NS2_FEATURE_IMU | NS2_FEATURE_RUMBLE);
++		return switch2_features_enable(ns2, switch2_feature_bits(ns2));
+ 	case NS2_INIT_GRIP_BUTTONS:
+ 		if (!switch2_ctlr_is_joycon(ns2->ctlr_type)) {
+ 			switch2_init_step_done(ns2, ns2->init_step);
+@@ -5424,6 +6020,15 @@ int switch2_init_controller(struct switch2_controller *ns2)
+ 			switch2_one_data, sizeof(switch2_one_data),
+ 			ns2->cfg);
+ 	case NS2_INIT_REPORT_FORMAT:
++		/* Over Bluetooth, each report has its own characteristic */
++		if (ns2->bt) {
++			int ret = switch2_bt_enable_input(ns2->bt);
++
++			if (ret < 0)
++				return ret;
++			switch2_init_step_done(ns2, ns2->init_step);
++			return switch2_init_controller(ns2);
++		}
+ 		switch (ns2->ctlr_type) {
+ 		case NS2_CTLR_TYPE_JCL:
+ 			return switch2_set_report_format(ns2, NS2_REPORT_JCL);
+@@ -5446,6 +6051,10 @@ int switch2_init_controller(struct switch2_controller *ns2)
+ 	case NS2_INIT_SET_PLAYER_LEDS:
+ 		return switch2_set_player_id(ns2, ns2->player_id);
+ 	case NS2_INIT_FINISH:
++		if (ns2->bt) {
++			switch2_init_step_done(ns2, ns2->init_step);
++			break;
++		}
+ 		return ns2->cfg->send_command(NS2_CMD_INIT, NS2_SUBCMD_INIT_USB,
+ 			switch2_init_cmd_data, sizeof(switch2_init_cmd_data), ns2->cfg);
+ 	default:
+@@ -5487,6 +6096,10 @@ static bool switch2_init_step_is_optional(enum switch2_init_step step,
+ 	const struct switch2_cmd_header *header)
+ {
+ 	switch (step) {
++	case NS2_INIT_BT_CMD07:
++		return header->command == NS2_CMD_BT_07;
++	case NS2_INIT_BT_CMD16:
++		return header->command == NS2_CMD_BT_16;
+ 	case NS2_INIT_READ_DEVICE_INFO:
+ 	case NS2_INIT_READ_PRIMARY_MODEL:
+ 	case NS2_INIT_READ_SECONDARY_MODEL:
+@@ -5533,6 +6146,10 @@ int switch2_receive_command(struct switch2_controller *ns2,
+ 		    header->command == NS2_CMD_FEATSEL &&
+ 		    header->subcommand == NS2_SUBCMD_FEATSEL_TRANSFER)
+ 			switch2_handle_imu_transfer(ns2, NULL, 0);
++		else if (ns2->bt && header->command == NS2_CMD_BT_PAIR &&
++			 ns2->init_step >= NS2_INIT_BT_PAIR_ADDRESSES &&
++			 ns2->init_step <= NS2_INIT_BT_PAIR_FINISH)
++			switch2_bt_pairing_failed(ns2, "request refused");
+ 		else if (switch2_init_step_is_optional(ns2->init_step, header))
+ 			switch2_init_step_done(ns2, ns2->init_step);
+ 		ret = -EIO;
+@@ -5542,6 +6159,18 @@ int switch2_receive_command(struct switch2_controller *ns2,
+ 	length -= 8;
+ 
+ 	switch (header->command) {
++	case NS2_CMD_BT_07:
++		if (header->subcommand == 1)
++			switch2_init_step_done(ns2, NS2_INIT_BT_CMD07);
++		break;
++	case NS2_CMD_BT_16:
++		if (header->subcommand == 1)
++			switch2_init_step_done(ns2, NS2_INIT_BT_CMD16);
++		break;
++	case NS2_CMD_BT_PAIR:
++		if (ns2->bt)
++			switch2_bt_handle_pairing(ns2, header->subcommand, message, length);
++		break;
+ 	case NS2_CMD_FLASH:
+ 		if (header->subcommand == NS2_SUBCMD_FLASH_READ) {
+ 			uint8_t read_size;
+@@ -5679,26 +6308,36 @@ EXPORT_SYMBOL_GPL(switch2_controller_detach_cfg);
+ static int switch2_probe(struct hid_device *hdev, const struct hid_device_id *id)
+ {
+ 	struct switch2_controller *ns2;
+-	struct usb_device *udev;
++	struct switch2_bt *bt = NULL;
+ 	char phys[64];
+ 	int ret;
+ 
+-	if (!hid_is_usb(hdev))
++	if (hid_is_usb(hdev)) {
++		if (usb_make_path(hid_to_usb_dev(hdev), phys, sizeof(phys)) < 0)
++			return -EINVAL;
++	} else if (hdev->bus == BUS_BLUETOOTH) {
++		/* The controller's address, which identifies it across reconnections */
++		if (!hdev->uniq[0])
++			return -EINVAL;
++		snprintf(phys, sizeof(phys), "bluetooth-%s", hdev->uniq);
++		bt = switch2_bt_create(hdev);
++		if (IS_ERR(bt))
++			return PTR_ERR(bt);
++	} else {
+ 		return -ENODEV;
+-
+-	udev = hid_to_usb_dev(hdev);
+-	if (usb_make_path(udev, phys, sizeof(phys)) < 0)
+-		return -EINVAL;
++	}
+ 
+ 	ret = hid_parse(hdev);
+ 	if (ret) {
+ 		hid_err(hdev, "parse failed %d\n", ret);
+-		return ret;
++		goto err_free_bt;
+ 	}
+ 
+ 	ns2 = switch2_get_controller(phys);
+-	if (IS_ERR(ns2))
+-		return PTR_ERR(ns2);
++	if (IS_ERR(ns2)) {
++		ret = PTR_ERR(ns2);
++		goto err_free_bt;
++	}
+ 
+ 	mutex_lock(&ns2->lock);
+ 	if (ns2->hdev) {
+@@ -5707,9 +6346,11 @@ static int switch2_probe(struct hid_device *hdev, const struct hid_device_id *id
+ 			"Second hdev tried to claim same controller, first=%p vs second=%p\n",
+ 			ns2->hdev, hdev);
+ 		kref_put(&ns2->refcount, switch2_kref_put);
+-		return -EBUSY;
++		ret = -EBUSY;
++		goto err_free_bt;
+ 	}
+ 	ns2->hdev = hdev;
++	ns2->bt = bt;
+ 	hid_set_drvdata(hdev, ns2);
+ 
+ 	switch (hdev->product | (hdev->vendor << 16)) {
+@@ -5749,21 +6390,29 @@ static int switch2_probe(struct hid_device *hdev, const struct hid_device_id *id
+ 	ret = 0;
+ 	if (ns2->cfg)
+ 		ret = switch2_init_controller(ns2);
++	mutex_unlock(&ns2->lock);
+ 
+-	if (!ret) {
+-		mutex_unlock(&ns2->lock);
++	/* Attaching starts the setup, which needs the lock */
++	if (!ret && bt)
++		ret = switch2_controller_attach_cfg(phys, &bt->cfg);
++
++	if (!ret)
+ 		return 0;
+-	}
+ 
++	mutex_lock(&ns2->lock);
+ 	hid_hw_close(hdev);
+ err_stop:
+ 	hid_hw_stop(hdev);
+ err_cleanup:
+ 	ida_free(&nintendo_player_id_allocator, ns2->player_id);
+ 	ns2->hdev = NULL;
++	ns2->bt = NULL;
+ 	mutex_unlock(&ns2->lock);
+ 	switch2_controller_put(ns2);
+ 	kref_put(&ns2->refcount, switch2_kref_put);
++err_free_bt:
++	if (bt)
++		switch2_bt_free(bt);
+ 
+ 	return ret;
+ }
+@@ -5771,15 +6420,21 @@ static int switch2_probe(struct hid_device *hdev, const struct hid_device_id *id
+ static void switch2_remove(struct hid_device *hdev)
+ {
+ 	struct switch2_controller *ns2 = hid_get_drvdata(hdev);
++	struct switch2_bt *bt = ns2->bt;
+ 
++	if (bt)
++		switch2_controller_detach_cfg(ns2);
+ 	switch2_controller_put(ns2);
+ 	mutex_lock(&ns2->lock);
+ 	ns2->hdev = NULL;
++	ns2->bt = NULL;
+ 	ida_free(&nintendo_player_id_allocator, ns2->player_id);
+ 	mutex_unlock(&ns2->lock);
+-	kref_put(&ns2->refcount, switch2_kref_put);
+ 	hid_hw_close(hdev);
+ 	hid_hw_stop(hdev);
++	if (bt)
++		switch2_bt_free(bt);
++	kref_put(&ns2->refcount, switch2_kref_put);
+ }
+ 
+ static const struct hid_device_id nintendo_hid_devices[] = {
+@@ -5819,6 +6474,14 @@ static const struct hid_device_id nintendo_hid_devices[] = {
+ 			 USB_DEVICE_ID_NINTENDO_NS2_PROCON) },
+ 	{ HID_USB_DEVICE(USB_VENDOR_ID_NINTENDO,
+ 			 USB_DEVICE_ID_NINTENDO_NS2_GCCON) },
++	{ HID_BLUETOOTH_DEVICE(USB_VENDOR_ID_NINTENDO,
++			 USB_DEVICE_ID_NINTENDO_NS2_JOYCONL) },
++	{ HID_BLUETOOTH_DEVICE(USB_VENDOR_ID_NINTENDO,
++			 USB_DEVICE_ID_NINTENDO_NS2_JOYCONR) },
++	{ HID_BLUETOOTH_DEVICE(USB_VENDOR_ID_NINTENDO,
++			 USB_DEVICE_ID_NINTENDO_NS2_PROCON) },
++	{ HID_BLUETOOTH_DEVICE(USB_VENDOR_ID_NINTENDO,
++			 USB_DEVICE_ID_NINTENDO_NS2_GCCON) },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(hid, nintendo_hid_devices);
+diff --git a/drivers/hid/hid-nintendo.h b/drivers/hid/hid-nintendo.h
+index 0639af91b7..38cb9ba364 100644
+--- a/drivers/hid/hid-nintendo.h
++++ b/drivers/hid/hid-nintendo.h
+@@ -21,6 +21,8 @@ enum switch2_cmd {
+ 	NS2_CMD_NFC = 0x01,
+ 	NS2_CMD_FLASH = 0x02,
+ 	NS2_CMD_INIT = 0x03,
++	/* Consoles send this and 0x16 when a Bluetooth link is set up, for reasons unknown */
++	NS2_CMD_BT_07 = 0x07,
+ 	NS2_CMD_GRIP = 0x08,
+ 	NS2_CMD_LED = 0x09,
+ 	NS2_CMD_VIBRATE = 0x0a,
+@@ -30,6 +32,7 @@ enum switch2_cmd {
+ 	NS2_CMD_FW_INFO = 0x10,
+ 	NS2_CMD_IMU = 0x11,
+ 	NS2_CMD_BT_PAIR = 0x15,
++	NS2_CMD_BT_16 = 0x16,
+ };
+ 
+ enum switch2_direction {
+-- 
+2.56.1
+

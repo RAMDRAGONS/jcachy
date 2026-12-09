@@ -160,10 +160,10 @@ index 0000000000..20c264f9da
 +MODULE_DESCRIPTION("HID driver for HORI Nintendo Switch licensed controllers");
 +MODULE_LICENSE("GPL");
 diff --git a/drivers/hid/hid-ids.h b/drivers/hid/hid-ids.h
-index 8b64cc2239..80a8a9f070 100644
+index 421e2c7dfc..7d89b3a9f3 100644
 --- a/drivers/hid/hid-ids.h
 +++ b/drivers/hid/hid-ids.h
-@@ -708,6 +708,7 @@
+@@ -710,6 +710,7 @@
  #define USB_DEVICE_ID_HARMONIX_WII_RB3_MPA_KEYBOARD_MODE	0x3338
  
  #define USB_VENDOR_ID_HORI			0x0f0d

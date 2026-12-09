@@ -1,0 +1,3303 @@
+From 6a95b15f2c3d2fa50aa1e796627eedad062aac1b Mon Sep 17 00:00:00 2001
+From: Judas Drekonym <77771385+RAMDRAGONS@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 04:26:11 -0500
+Subject: [PATCH] HID: nintendo: match console input and rumble handling
+
+Sticks, motion data and rumble were handled differently from Nintendo's
+consoles, and some rumble was stronger than consoles allow. Follow the
+console's behavior for both Switch and Switch 2 controllers.
+
+Sticks: use the deadzones and ranges stored in each controller, scale
+each direction separately, and use the console's fallbacks if there's
+no valid calibration. Also calibrate the GameCube triggers.
+
+Switch IMU: only report new samples, from oldest to newest, with the
+console's calibration and timing.
+
+Switch 2 IMU: add motion sensor support by decoding the compressed data
+in the native reports, using the ranges and the gyro bias stored in the
+controller. Reset the IMU's FIFO on the firmware versions that need it.
+
+Rumble: apply the console's amplitude limits, which depend on the
+frequency and the controller. On Switch 2 controllers they also depend
+on the previous frame. Use the left motor for strong rumble and the
+right one for weak rumble on the Switch 2 Pro Controller, like on
+Switch controllers, so that each one has its own limit. Limit the
+Switch 2 GameCube controller's motor to being on half of the time. Full
+rumble on Switch controllers is weaker than before.
+
+Always send the Switch 2 rumble parameters with the actuators' thermal
+protection turned on. Log a warning if a controller reports a high
+temperature.
+
+Buttons: map the Switch 2 face buttons by position. This swaps A and B
+on the Pro Controller and the right Joy-Con, and changes B, X and Y on
+the GameCube controller, so existing remaps may need to be updated.
+Report the right Joy-Con 2's stick as ABS_RX and ABS_RY.
+
+The calculations, decoders and setup messages were compared with the
+console's own code in an emulator. On hardware, only the Switch 2 Pro
+Controller over USB was tested: its setup, a replay of its recorded
+motion data, and one short 10% rumble on each motor.
+---
+ drivers/hid/hid-nintendo.c | 2538 +++++++++++++++++++++++++++---------
+ drivers/hid/hid-nintendo.h |    1 +
+ 2 files changed, 1941 insertions(+), 598 deletions(-)
+
+diff --git a/drivers/hid/hid-nintendo.c b/drivers/hid/hid-nintendo.c
+index 532ea1e193..3f8f9286b1 100644
+--- a/drivers/hid/hid-nintendo.c
++++ b/drivers/hid/hid-nintendo.c
+@@ -44,12 +44,149 @@
+ #include <linux/input.h>
+ #include <linux/jiffies.h>
+ #include <linux/leds.h>
++#include <linux/math64.h>
+ #include <linux/module.h>
+ #include <linux/power_supply.h>
+ #include <linux/spinlock.h>
+ #include <linux/usb.h>
+ #include "usbhid/usbhid.h"
+ 
++/* Stick range ratios are 12-bit fixed point fractions */
++#define NINTENDO_STICK_RATIO_ONE	0xfff
++#define NINTENDO_STICK_MAX		32767
++
++/*
++ * All values are in raw ADC counts. The ranges are distances from the center,
++ * with the positive direction first.
++ */
++struct nintendo_stick {
++	u16 center_x;
++	u16 center_y;
++	u16 range_x[2];
++	u16 range_y[2];
++	u16 deadzone;
++	bool axial_deadzone;
++	/* Use the position in the next report as the center */
++	bool needs_center;
++};
++
++struct nintendo_axis_model {
++	u16 center_min;
++	u16 center_max;
++	/* Shortest plausible strokes, with the positive direction first */
++	u16 stroke[2];
++	/* Fractions of the calibrated strokes that reach full tilt */
++	u16 ratio[2];
++};
++
++struct nintendo_stick_model {
++	struct nintendo_axis_model x;
++	struct nintendo_axis_model y;
++	u16 deadzone;
++};
++
++static void nintendo_unpack_pair(const u8 *data, u16 *x, u16 *y)
++{
++	*x = data[0] | ((data[1] & 0x0f) << 8);
++	*y = (data[1] >> 4) | (data[2] << 4);
++}
++
++static u16 nintendo_stick_scale_range(u16 stroke, u16 ratio)
++{
++	return (u32)stroke * ratio / NINTENDO_STICK_RATIO_ONE;
++}
++
++static bool nintendo_stick_is_valid(const struct nintendo_stick *stick)
++{
++	return stick->range_x[0] > stick->deadzone &&
++	       stick->range_x[1] > stick->deadzone &&
++	       stick->range_y[0] > stick->deadzone &&
++	       stick->range_y[1] > stick->deadzone;
++}
++
++static s32 nintendo_stick_axial_deadzone(s32 val, s32 deadzone)
++{
++	if (abs(val) <= deadzone)
++		return 0;
++	return val > 0 ? val - deadzone : val + deadzone;
++}
++
++/*
++ * Map a raw stick position to a circle with a radius of NINTENDO_STICK_MAX,
++ * rescaled so that the output starts from 0 at the edge of the deadzone.
++ *
++ * Consoles use a radial deadzone, except for sticks with an octagonal gate,
++ * whose notches need a per-axis deadzone to line up with the axes.
++ *
++ * The caller must ensure nintendo_stick_is_valid(). Since raw values and
++ * ranges are at most 12 bits wide, no intermediate value exceeds 63 bits.
++ */
++static void nintendo_stick_map(const struct nintendo_stick *stick,
++			       u16 raw_x, u16 raw_y, s32 *out_x, s32 *out_y)
++{
++	s32 x = raw_x - stick->center_x;
++	s32 y = raw_y - stick->center_y;
++	s64 range_x, range_y;
++	s64 scaled_x, scaled_y, dead, full, mag, num, div;
++
++	if (stick->axial_deadzone) {
++		x = nintendo_stick_axial_deadzone(x, stick->deadzone);
++		y = nintendo_stick_axial_deadzone(y, stick->deadzone);
++		range_x = stick->range_x[x < 0] - stick->deadzone;
++		range_y = stick->range_y[y < 0] - stick->deadzone;
++		dead = 0;
++	} else {
++		range_x = stick->range_x[x < 0];
++		range_y = stick->range_y[y < 0];
++		dead = max(range_x, range_y) * stick->deadzone;
++	}
++
++	/* Bring both axes to a common scale so the range becomes a circle */
++	scaled_x = x * range_y;
++	scaled_y = y * range_x;
++	full = range_x * range_y;
++	mag = int_sqrt64(scaled_x * scaled_x + scaled_y * scaled_y);
++
++	if (mag <= dead) {
++		*out_x = 0;
++		*out_y = 0;
++		return;
++	}
++
++	if (mag < full) {
++		num = NINTENDO_STICK_MAX * (mag - dead);
++		div = mag * (full - dead);
++	} else {
++		num = NINTENDO_STICK_MAX;
++		div = mag;
++	}
++
++	*out_x = div64_s64(scaled_x * num, div);
++	*out_y = div64_s64(scaled_y * num, div);
++
++	/*
++	 * Consoles round down further if the result is out of bounds, but they
++	 * check against the size of the range instead of the output. This can
++	 * only be true for ranges that are too small to be from a real stick.
++	 */
++	if (mag >= full && (s64)*out_x * *out_x + (s64)*out_y * *out_y > full * full) {
++		*out_x = div64_s64(scaled_x * num, mag + 1);
++		*out_y = div64_s64(scaled_y * num, mag + 1);
++	}
++}
++
++static void nintendo_stick_process(struct nintendo_stick *stick,
++				   u16 raw_x, u16 raw_y, s32 *out_x, s32 *out_y)
++{
++	if (stick->needs_center) {
++		stick->center_x = raw_x;
++		stick->center_y = raw_y;
++		stick->needs_center = false;
++	}
++
++	nintendo_stick_map(stick, raw_x, raw_y, out_x, out_y);
++}
++
+ /*
+  * Reference the url below for the following HID report defines:
+  * https://github.com/dekuNukem/Nintendo_Switch_Reverse_Engineering
+@@ -131,6 +268,17 @@
+ #define JC_CAL_FCT_DATA_LEFT_ADDR	 0x603d
+ #define JC_CAL_FCT_DATA_RIGHT_ADDR	 0x6046
+ 
++/*
++ * SPI storage addresses of the stick model parameters, which hold the deadzone
++ * and the fraction of the calibrated stroke that reaches full tilt.
++ */
++#define JC_STICK_PARAM_LEFT_ADDR	 0x6086
++#define JC_STICK_PARAM_RIGHT_ADDR	 0x6098
++#define JC_STICK_PARAM_SIZE		 18
++
++/* Firmware versions are the major version followed by the minor version */
++#define JC_FW_VERSION(major, minor)	 (((major) << 16) | (minor))
++
+ /* SPI storage addresses of IMU factory calibration data */
+ #define JC_IMU_CAL_FCT_DATA_ADDR	 0x6020
+ #define JC_IMU_CAL_FCT_DATA_END	 0x6037
+@@ -141,21 +289,26 @@
+ #define JC_IMU_CAL_USR_DATA_ADDR	 0x8028
+ 
+ /* The raw analog joystick values will be mapped in terms of this magnitude */
+-#define JC_MAX_STICK_MAG		 32767
+-#define JC_STICK_FUZZ			 250
+-#define JC_STICK_FLAT			 500
++#define JC_MAX_STICK_MAG		 NINTENDO_STICK_MAX
++/*
++ * The deadzone is already applied. Fuzz would also keep a released stick from
++ * settling at exactly 0.
++ */
++#define JC_STICK_FUZZ			 0
++#define JC_STICK_FLAT			 0
+ 
+ /* Hat values for pro controller's d-pad */
+ #define JC_MAX_DPAD_MAG		1
+ #define JC_DPAD_FUZZ		0
+ #define JC_DPAD_FLAT		0
+ 
+-/* Under most circumstances IMU reports are pushed every 15ms; use as default */
+-#define JC_IMU_DFLT_AVG_DELTA_MS	15
+-/* How many samples to sum before calculating average IMU report delta */
+-#define JC_IMU_SAMPLES_PER_DELTA_AVG	300
+-/* Controls how many dropped IMU packets at once trigger a warning message */
+-#define JC_IMU_DROPPED_PKT_WARNING	3
++/* The IMU samples, as well as the report timer, are in steps of 5ms */
++#define JC_IMU_SAMPLE_MS		5
++#define JC_IMU_SAMPLES_PER_REPORT	3
++/* Older firmware than this doesn't have a usable report timer */
++#define JC_IMU_TIMER_MIN_FW		JC_FW_VERSION(3, 0x43)
++/* Controls how many dropped IMU samples at once trigger a warning message */
++#define JC_IMU_DROPPED_SAMPLE_WARNING	9
+ 
+ /*
+  * The controller's accelerometer has a sensor resolution of 16bits and is
+@@ -166,6 +319,8 @@
+  */
+ #define JC_IMU_MAX_ACCEL_MAG		32767
+ #define JC_IMU_ACCEL_RES_PER_G		4096
++/* Calibration data is in terms of 16384 digits per G */
++#define JC_IMU_ACCEL_CAL_MULT		4
+ #define JC_IMU_ACCEL_FUZZ		10
+ #define JC_IMU_ACCEL_FLAT		0
+ 
+@@ -184,10 +339,10 @@
+  * Now, 14.247 truncating to 14 loses a lot of precision, so we rescale the
+  * min/max range by 1000.
+  */
+-#define JC_IMU_PREC_RANGE_SCALE	1000
+-/* Note: change mag and res_per_dps if prec_range_scale is ever altered */
+ #define JC_IMU_MAX_GYRO_MAG		32767000 /* (2^16-1)*1000 */
+ #define JC_IMU_GYRO_RES_PER_DPS		14247 /* (14.247*1000) */
++/* The rotation speed at which the gyro reads its calibrated scale value */
++#define JC_IMU_GYRO_CAL_DPS		936
+ #define JC_IMU_GYRO_FUZZ		10
+ #define JC_IMU_GYRO_FLAT		0
+ 
+@@ -198,12 +353,6 @@ struct joycon_rumble_freq_data {
+ 	u16 freq; /* Hz*/
+ };
+ 
+-struct joycon_rumble_amp_data {
+-	u8 high;
+-	u16 low;
+-	u16 amp;
+-};
+-
+ #if IS_ENABLED(CONFIG_NINTENDO_FF)
+ /*
+  * These tables are from
+@@ -266,45 +415,51 @@ static const struct joycon_rumble_freq_data joycon_rumble_frequencies[] = {
+ 	{ 0xf401, 0x00, 1199 }, { 0xf801, 0x00, 1226 }, { 0xfc01, 0x00, 1253 }
+ };
+ 
+-#define joycon_max_rumble_amp	(1003)
+-static const struct joycon_rumble_amp_data joycon_rumble_amplitudes[] = {
+-	/* high, low, amp */
+-	{ 0x00, 0x0040,    0 },
+-	{ 0x02, 0x8040,   10 }, { 0x04, 0x0041,   12 }, { 0x06, 0x8041,   14 },
+-	{ 0x08, 0x0042,   17 }, { 0x0a, 0x8042,   20 }, { 0x0c, 0x0043,   24 },
+-	{ 0x0e, 0x8043,   28 }, { 0x10, 0x0044,   33 }, { 0x12, 0x8044,   40 },
+-	{ 0x14, 0x0045,   47 }, { 0x16, 0x8045,   56 }, { 0x18, 0x0046,   67 },
+-	{ 0x1a, 0x8046,   80 }, { 0x1c, 0x0047,   95 }, { 0x1e, 0x8047,  112 },
+-	{ 0x20, 0x0048,  117 }, { 0x22, 0x8048,  123 }, { 0x24, 0x0049,  128 },
+-	{ 0x26, 0x8049,  134 }, { 0x28, 0x004a,  140 }, { 0x2a, 0x804a,  146 },
+-	{ 0x2c, 0x004b,  152 }, { 0x2e, 0x804b,  159 }, { 0x30, 0x004c,  166 },
+-	{ 0x32, 0x804c,  173 }, { 0x34, 0x004d,  181 }, { 0x36, 0x804d,  189 },
+-	{ 0x38, 0x004e,  198 }, { 0x3a, 0x804e,  206 }, { 0x3c, 0x004f,  215 },
+-	{ 0x3e, 0x804f,  225 }, { 0x40, 0x0050,  230 }, { 0x42, 0x8050,  235 },
+-	{ 0x44, 0x0051,  240 }, { 0x46, 0x8051,  245 }, { 0x48, 0x0052,  251 },
+-	{ 0x4a, 0x8052,  256 }, { 0x4c, 0x0053,  262 }, { 0x4e, 0x8053,  268 },
+-	{ 0x50, 0x0054,  273 }, { 0x52, 0x8054,  279 }, { 0x54, 0x0055,  286 },
+-	{ 0x56, 0x8055,  292 }, { 0x58, 0x0056,  298 }, { 0x5a, 0x8056,  305 },
+-	{ 0x5c, 0x0057,  311 }, { 0x5e, 0x8057,  318 }, { 0x60, 0x0058,  325 },
+-	{ 0x62, 0x8058,  332 }, { 0x64, 0x0059,  340 }, { 0x66, 0x8059,  347 },
+-	{ 0x68, 0x005a,  355 }, { 0x6a, 0x805a,  362 }, { 0x6c, 0x005b,  370 },
+-	{ 0x6e, 0x805b,  378 }, { 0x70, 0x005c,  387 }, { 0x72, 0x805c,  395 },
+-	{ 0x74, 0x005d,  404 }, { 0x76, 0x805d,  413 }, { 0x78, 0x005e,  422 },
+-	{ 0x7a, 0x805e,  431 }, { 0x7c, 0x005f,  440 }, { 0x7e, 0x805f,  450 },
+-	{ 0x80, 0x0060,  460 }, { 0x82, 0x8060,  470 }, { 0x84, 0x0061,  480 },
+-	{ 0x86, 0x8061,  491 }, { 0x88, 0x0062,  501 }, { 0x8a, 0x8062,  512 },
+-	{ 0x8c, 0x0063,  524 }, { 0x8e, 0x8063,  535 }, { 0x90, 0x0064,  547 },
+-	{ 0x92, 0x8064,  559 }, { 0x94, 0x0065,  571 }, { 0x96, 0x8065,  584 },
+-	{ 0x98, 0x0066,  596 }, { 0x9a, 0x8066,  609 }, { 0x9c, 0x0067,  623 },
+-	{ 0x9e, 0x8067,  636 }, { 0xa0, 0x0068,  650 }, { 0xa2, 0x8068,  665 },
+-	{ 0xa4, 0x0069,  679 }, { 0xa6, 0x8069,  694 }, { 0xa8, 0x006a,  709 },
+-	{ 0xaa, 0x806a,  725 }, { 0xac, 0x006b,  741 }, { 0xae, 0x806b,  757 },
+-	{ 0xb0, 0x006c,  773 }, { 0xb2, 0x806c,  790 }, { 0xb4, 0x006d,  808 },
+-	{ 0xb6, 0x806d,  825 }, { 0xb8, 0x006e,  843 }, { 0xba, 0x806e,  862 },
+-	{ 0xbc, 0x006f,  881 }, { 0xbe, 0x806f,  900 }, { 0xc0, 0x0070,  920 },
+-	{ 0xc2, 0x8070,  940 }, { 0xc4, 0x0071,  960 }, { 0xc6, 0x8071,  981 },
+-	{ 0xc8, 0x0072, joycon_max_rumble_amp }
++/*
++ * Amplitudes are encoded as the number of these that they're greater than or
++ * equal to, in units of 1/2^20. Other than the first, each one is the midpoint
++ * between the amplitudes of two codes. Higher codes than these are never used,
++ * since their amplitudes are over the limit.
++ */
++static const u32 joycon_rumble_amp_thresholds[] = {
++	4944, 6340, 7540, 8966, 10663, 12681, 15080, 17933,
++	21327, 25362, 30161, 35867, 42654, 50724, 60322, 66986,
++	69952, 73049, 76283, 79661, 83188, 86871, 90717, 94733,
++	98927, 103307, 107881, 112657, 117645, 122854, 128293, 132507,
++	135408, 138373, 141403, 144499, 147664, 150897, 154201, 157578,
++	161028, 164554, 168158, 171840, 175603, 179448, 183377, 187393,
++	191496, 195689, 199974, 204353, 208828, 213401, 218074, 222849,
++	227729, 232715, 237811, 243019, 248340, 253778, 259335, 265014,
++	270817, 276747, 282807, 288999, 295328, 301795, 308403, 315156,
++	322057, 329109, 336316, 343680, 351206, 358896, 366755, 374786,
++	382993, 391379, 399949, 408707, 417657, 426802, 436148, 445698,
++	455458, 465431, 475623, 486038, 496680, 507556, 518670, 530028,
++	541634, 553494, 565614, 577999,
+ };
++
++/* Limit on the combined amplitude of both frequencies, in units of 1/2^30 */
++#define JC_RUMBLE_MAX_AMP	596570944ULL
++#define JC_RUMBLE_AMP_SHIFT	10
++#define JC_RUMBLE_GAIN_ONE	10000
++
++/* Amplitude multipliers, which are interpolated between frequencies */
++struct joycon_rumble_gain {
++	u16 freq;
++	u16 gain;
++};
++
++static const struct joycon_rumble_gain joycon_rumble_gains[] = {
++	{ 170, 10000 }, { 178, 7344 }, { 190, 7344 }, { 200, 10000 },
++	{ 310, 10000 }, { 322, 6156 }, { 344, 6156 }, { 356, 10000 },
++};
++
++static const struct joycon_rumble_gain procon_rumble_gains[] = {
++	{ 322, 10000 }, { 344, 6156 }, { 356, 10000 },
++};
++
++/* The N64 Rumble Pak can only be turned on or off */
++static const u8 n64_rumble_on[] = { 0x04, 0x9b, 0x40, 0x40 };
++static const u8 joycon_rumble_neutral[] = { 0x00, 0x01, 0x40, 0x40 };
+ static const u16 JC_RUMBLE_DFLT_LOW_FREQ = 160;
+ static const u16 JC_RUMBLE_DFLT_HIGH_FREQ = 320;
+ static const unsigned short JC_RUMBLE_ZERO_AMP_PKT_CNT = 5;
+@@ -333,9 +488,9 @@ enum joycon_ctlr_type {
+ };
+ 
+ struct joycon_stick_cal {
+-	s32 max;
+-	s32 min;
+-	s32 center;
++	u16 center;
++	/* Positive direction first */
++	u16 stroke[2];
+ };
+ 
+ struct joycon_imu_cal {
+@@ -603,6 +758,8 @@ struct joycon_ctlr {
+ 	u8 mac_addr[6];
+ 	char *mac_addr_str;
+ 	enum joycon_ctlr_type ctlr_type;
++	u32 fw_version;
++	u8 cal_format;
+ 
+ 	/* The following members are used for synchronous sends/receives */
+ 	enum joycon_msg_type msg_type;
+@@ -621,18 +778,12 @@ struct joycon_ctlr {
+ 	bool subcmd_rate_relaxed;
+ 
+ 	/* factory calibration data */
+-	struct joycon_stick_cal left_stick_cal_x;
+-	struct joycon_stick_cal left_stick_cal_y;
+-	struct joycon_stick_cal right_stick_cal_x;
+-	struct joycon_stick_cal right_stick_cal_y;
++	struct nintendo_stick left_stick;
++	struct nintendo_stick right_stick;
+ 
+ 	struct joycon_imu_cal accel_cal;
+ 	struct joycon_imu_cal gyro_cal;
+ 
+-	/* prevents needlessly recalculating these divisors every sample */
+-	s32 imu_cal_accel_divisor[3];
+-	s32 imu_cal_gyro_divisor[3];
+-
+ 	/* power supply data */
+ 	struct power_supply *battery;
+ 	struct power_supply_desc battery_desc;
+@@ -657,11 +808,8 @@ struct joycon_ctlr {
+ 	struct input_dev *imu_input;
+ 	bool imu_first_packet_received; /* helps in initiating timestamp */
+ 	unsigned int imu_timestamp_us; /* timestamp we report to userspace */
+-	unsigned int imu_last_pkt_ms; /* used to calc imu report delta */
+-	/* the following are used to track the average imu report time delta */
+-	unsigned int imu_delta_samples_count;
+-	unsigned int imu_delta_samples_sum;
+-	unsigned int imu_avg_delta_ms;
++	unsigned int imu_last_pkt_ms; /* used if there's no report timer */
++	u8 imu_last_timer;
+ };
+ 
+ /* Helper macros for checking controller type */
+@@ -1101,17 +1249,120 @@ static int joycon_check_for_cal_magic(struct joycon_ctlr *ctlr, u32 flash_addr)
+ 	return reply[0] != JC_CAL_USR_MAGIC_0 || reply[1] != JC_CAL_USR_MAGIC_1;
+ }
+ 
++static const struct nintendo_stick_model *joycon_default_stick_model(struct joycon_ctlr *ctlr)
++{
++#define JC_AXIS_MODEL(min, max, pos, neg, full_ratio) {	\
++	.center_min = (min),				\
++	.center_max = (max),				\
++	.stroke = { (pos), (neg) },			\
++	.ratio = { (full_ratio), (full_ratio) },	\
++}
++	static const struct nintendo_stick_model joycon = {
++		.x = JC_AXIS_MODEL(1174, 2740, 750, 750, 3604),
++		.y = JC_AXIS_MODEL(1174, 2740, 750, 750, 3604),
++		.deadzone = 174,
++	};
++	static const struct nintendo_stick_model old_joycon = {
++		.x = JC_AXIS_MODEL(1228, 2868, 700, 700, 3604),
++		.y = JC_AXIS_MODEL(1228, 2868, 700, 700, 3604),
++		.deadzone = 174,
++	};
++	static const struct nintendo_stick_model procon = {
++		.x = JC_AXIS_MODEL(1587, 2503, 1236, 1345, 3481),
++		.y = JC_AXIS_MODEL(1587, 2503, 1345, 1345, 3481),
++		.deadzone = 150,
++	};
++	static const struct nintendo_stick_model old_procon = {
++		.x = JC_AXIS_MODEL(1605, 2531, 1450, 1450, 3481),
++		.y = JC_AXIS_MODEL(1605, 2531, 1450, 1450, 3481),
++		.deadzone = 150,
++	};
++#undef JC_AXIS_MODEL
++	bool old = ctlr->fw_version <= JC_FW_VERSION(2, 0x5a);
++
++	switch (ctlr->ctlr_type) {
++	case JOYCON_CTLR_TYPE_JCL:
++	case JOYCON_CTLR_TYPE_JCR:
++		return old ? &old_joycon : &joycon;
++	default:
++		return old ? &old_procon : &procon;
++	}
++}
++
++static bool joycon_stick_model_is_valid(const struct nintendo_stick_model *model)
++{
++	return model->x.ratio[0] && model->x.ratio[1] && model->y.ratio[1] &&
++	       model->x.stroke[0] > model->deadzone &&
++	       model->x.stroke[1] > model->deadzone &&
++	       model->y.stroke[0] > model->deadzone &&
++	       model->y.stroke[1] > model->deadzone;
++}
++
++static void joycon_parse_stick_model(struct joycon_ctlr *ctlr,
++				     struct nintendo_stick_model *model,
++				     const u8 *raw)
++{
++	bool is_joycon = ctlr->ctlr_type == JOYCON_CTLR_TYPE_JCL ||
++			 ctlr->ctlr_type == JOYCON_CTLR_TYPE_JCR;
++	u16 ratio;
++	int i;
++
++	nintendo_unpack_pair(raw + 3, &model->deadzone, &ratio);
++	nintendo_unpack_pair(raw + 12, &model->x.center_max, &model->y.center_max);
++	nintendo_unpack_pair(raw + 15, &model->x.center_min, &model->y.center_min);
++
++	for (i = 0; i < 2; i++) {
++		nintendo_unpack_pair(raw + 6 + i * 3, &model->x.stroke[i],
++				     &model->y.stroke[i]);
++		model->x.stroke[i] = model->x.stroke[i] * 90 / 100;
++		model->y.stroke[i] = model->y.stroke[i] * 90 / 100;
++
++		model->x.ratio[i] = ratio;
++		model->y.ratio[i] = ratio;
++		/* The sticks of these Joy-Cons have a shorter stroke on the X axis */
++		if (is_joycon && !(raw[1] & BIT(0)))
++			model->x.ratio[i] = ratio * 90 / 100;
++	}
++}
++
++static void joycon_request_stick_model(struct joycon_ctlr *ctlr, u16 addr,
++				       struct nintendo_stick_model *model,
++				       const char *name)
++{
++	u8 *raw;
++
++	if (ctlr->cal_format &&
++	    !joycon_request_spi_flash_read(ctlr, addr, JC_STICK_PARAM_SIZE, &raw)) {
++		joycon_parse_stick_model(ctlr, model, raw);
++		if (joycon_stick_model_is_valid(model))
++			return;
++	}
++
++	hid_info(ctlr->hdev, "using default parameters for %s stick\n", name);
++	*model = *joycon_default_stick_model(ctlr);
++}
++
++static bool joycon_stick_cal_is_valid(const struct joycon_stick_cal *cal,
++				      const struct nintendo_axis_model *model)
++{
++	return cal->center >= model->center_min &&
++	       cal->center <= model->center_max &&
++	       cal->stroke[0] > model->stroke[0] &&
++	       cal->stroke[0] < 4096 - model->center_min &&
++	       cal->stroke[1] > model->stroke[1] &&
++	       cal->stroke[1] < model->center_max;
++}
++
+ static int joycon_read_stick_calibration(struct joycon_ctlr *ctlr, u16 cal_addr,
+-					 struct joycon_stick_cal *cal_x,
+-					 struct joycon_stick_cal *cal_y,
++					 const struct nintendo_stick_model *model,
++					 struct nintendo_stick *stick,
+ 					 bool left_stick)
+ {
+-	s32 x_max_above;
+-	s32 x_min_below;
+-	s32 y_max_above;
+-	s32 y_min_below;
++	struct joycon_stick_cal x;
++	struct joycon_stick_cal y;
+ 	u8 *raw_cal;
+ 	int ret;
++	int i;
+ 
+ 	ret = joycon_request_spi_flash_read(ctlr, cal_addr,
+ 					    JC_CAL_STICK_DATA_SIZE, &raw_cal);
+@@ -1120,183 +1371,184 @@ static int joycon_read_stick_calibration(struct joycon_ctlr *ctlr, u16 cal_addr,
+ 
+ 	/* stick calibration parsing: note the order differs based on stick */
+ 	if (left_stick) {
+-		x_max_above = hid_field_extract(ctlr->hdev, (raw_cal + 0), 0,
+-						12);
+-		y_max_above = hid_field_extract(ctlr->hdev, (raw_cal + 1), 4,
+-						12);
+-		cal_x->center = hid_field_extract(ctlr->hdev, (raw_cal + 3), 0,
+-						  12);
+-		cal_y->center = hid_field_extract(ctlr->hdev, (raw_cal + 4), 4,
+-						  12);
+-		x_min_below = hid_field_extract(ctlr->hdev, (raw_cal + 6), 0,
+-						12);
+-		y_min_below = hid_field_extract(ctlr->hdev, (raw_cal + 7), 4,
+-						12);
++		nintendo_unpack_pair(raw_cal + 0, &x.stroke[0], &y.stroke[0]);
++		nintendo_unpack_pair(raw_cal + 3, &x.center, &y.center);
++		nintendo_unpack_pair(raw_cal + 6, &x.stroke[1], &y.stroke[1]);
+ 	} else {
+-		cal_x->center = hid_field_extract(ctlr->hdev, (raw_cal + 0), 0,
+-						  12);
+-		cal_y->center = hid_field_extract(ctlr->hdev, (raw_cal + 1), 4,
+-						  12);
+-		x_min_below = hid_field_extract(ctlr->hdev, (raw_cal + 3), 0,
+-						12);
+-		y_min_below = hid_field_extract(ctlr->hdev, (raw_cal + 4), 4,
+-						12);
+-		x_max_above = hid_field_extract(ctlr->hdev, (raw_cal + 6), 0,
+-						12);
+-		y_max_above = hid_field_extract(ctlr->hdev, (raw_cal + 7), 4,
+-						12);
++		nintendo_unpack_pair(raw_cal + 0, &x.center, &y.center);
++		nintendo_unpack_pair(raw_cal + 3, &x.stroke[1], &y.stroke[1]);
++		nintendo_unpack_pair(raw_cal + 6, &x.stroke[0], &y.stroke[0]);
+ 	}
+ 
+-	cal_x->max = cal_x->center + x_max_above;
+-	cal_x->min = cal_x->center - x_min_below;
+-	cal_y->max = cal_y->center + y_max_above;
+-	cal_y->min = cal_y->center - y_min_below;
++	if (!joycon_stick_cal_is_valid(&x, &model->x) ||
++	    !joycon_stick_cal_is_valid(&y, &model->y))
++		return -EINVAL;
+ 
+-	/* check if calibration values are plausible */
+-	if (cal_x->min >= cal_x->center || cal_x->center >= cal_x->max ||
+-	    cal_y->min >= cal_y->center || cal_y->center >= cal_y->max)
+-		ret = -EINVAL;
+-
+-	return ret;
+-}
+-
+-static const u16 DFLT_STICK_CAL_CEN = 2000;
+-static const u16 DFLT_STICK_CAL_MAX = 3500;
+-static const u16 DFLT_STICK_CAL_MIN = 500;
+-static void joycon_use_default_calibration(struct hid_device *hdev,
+-					   struct joycon_stick_cal *cal_x,
+-					   struct joycon_stick_cal *cal_y,
+-					   const char *stick, int ret)
+-{
+-	hid_warn(hdev,
+-		 "Failed to read %s stick cal, using defaults; e=%d\n",
+-		 stick, ret);
+-
+-	cal_x->center = cal_y->center = DFLT_STICK_CAL_CEN;
+-	cal_x->max = cal_y->max = DFLT_STICK_CAL_MAX;
+-	cal_x->min = cal_y->min = DFLT_STICK_CAL_MIN;
+-}
+-
+-static int joycon_request_calibration(struct joycon_ctlr *ctlr)
+-{
+-	u16 left_stick_addr = JC_CAL_FCT_DATA_LEFT_ADDR;
+-	u16 right_stick_addr = JC_CAL_FCT_DATA_RIGHT_ADDR;
+-	int ret;
+-
+-	hid_dbg(ctlr->hdev, "requesting cal data\n");
+-
+-	/* check if user stick calibrations are present */
+-	if (!joycon_check_for_cal_magic(ctlr, JC_CAL_USR_LEFT_MAGIC_ADDR)) {
+-		left_stick_addr = JC_CAL_USR_LEFT_DATA_ADDR;
+-		hid_info(ctlr->hdev, "using user cal for left stick\n");
+-	} else {
+-		hid_info(ctlr->hdev, "using factory cal for left stick\n");
+-	}
+-	if (!joycon_check_for_cal_magic(ctlr, JC_CAL_USR_RIGHT_MAGIC_ADDR)) {
+-		right_stick_addr = JC_CAL_USR_RIGHT_DATA_ADDR;
+-		hid_info(ctlr->hdev, "using user cal for right stick\n");
+-	} else {
+-		hid_info(ctlr->hdev, "using factory cal for right stick\n");
++	stick->center_x = x.center;
++	stick->center_y = y.center;
++	for (i = 0; i < 2; i++) {
++		stick->range_x[i] = nintendo_stick_scale_range(x.stroke[i],
++							       model->x.ratio[i]);
++		stick->range_y[i] = nintendo_stick_scale_range(y.stroke[i],
++							       model->y.ratio[i]);
+ 	}
++	stick->deadzone = model->deadzone;
++	stick->needs_center = false;
+ 
+-	/* read the left stick calibration data */
+-	ret = joycon_read_stick_calibration(ctlr, left_stick_addr,
+-					    &ctlr->left_stick_cal_x,
+-					    &ctlr->left_stick_cal_y,
+-					    true);
+-
+-	if (ret)
+-		joycon_use_default_calibration(ctlr->hdev,
+-					       &ctlr->left_stick_cal_x,
+-					       &ctlr->left_stick_cal_y,
+-					       "left", ret);
+-
+-	/* read the right stick calibration data */
+-	ret = joycon_read_stick_calibration(ctlr, right_stick_addr,
+-					    &ctlr->right_stick_cal_x,
+-					    &ctlr->right_stick_cal_y,
+-					    false);
+-
+-	if (ret)
+-		joycon_use_default_calibration(ctlr->hdev,
+-					       &ctlr->right_stick_cal_x,
+-					       &ctlr->right_stick_cal_y,
+-					       "right", ret);
+-
+-	hid_dbg(ctlr->hdev, "calibration:\n"
+-			    "l_x_c=%d l_x_max=%d l_x_min=%d\n"
+-			    "l_y_c=%d l_y_max=%d l_y_min=%d\n"
+-			    "r_x_c=%d r_x_max=%d r_x_min=%d\n"
+-			    "r_y_c=%d r_y_max=%d r_y_min=%d\n",
+-			    ctlr->left_stick_cal_x.center,
+-			    ctlr->left_stick_cal_x.max,
+-			    ctlr->left_stick_cal_x.min,
+-			    ctlr->left_stick_cal_y.center,
+-			    ctlr->left_stick_cal_y.max,
+-			    ctlr->left_stick_cal_y.min,
+-			    ctlr->right_stick_cal_x.center,
+-			    ctlr->right_stick_cal_x.max,
+-			    ctlr->right_stick_cal_x.min,
+-			    ctlr->right_stick_cal_y.center,
+-			    ctlr->right_stick_cal_y.max,
+-			    ctlr->right_stick_cal_y.min);
+-
+-	return 0;
++	return nintendo_stick_is_valid(stick) ? 0 : -EINVAL;
+ }
+ 
+-/*
+- * These divisors are calculated once rather than for each sample. They are only
+- * dependent on the IMU calibration values. They are used when processing the
+- * IMU input reports.
+- */
+-static void joycon_calc_imu_cal_divisors(struct joycon_ctlr *ctlr)
++static void joycon_use_uncalibrated_stick(const struct nintendo_stick_model *model,
++					  struct nintendo_stick *stick)
+ {
+-	int i, divz = 0;
++	int i;
+ 
+-	for (i = 0; i < 3; i++) {
+-		ctlr->imu_cal_accel_divisor[i] = ctlr->accel_cal.scale[i] -
+-						ctlr->accel_cal.offset[i];
+-		ctlr->imu_cal_gyro_divisor[i] = ctlr->gyro_cal.scale[i] -
+-						ctlr->gyro_cal.offset[i];
++	for (i = 0; i < 2; i++) {
++		stick->range_x[i] = model->x.stroke[i];
++		stick->range_y[i] = model->y.stroke[i];
++	}
++	stick->deadzone = model->deadzone * 2;
++	stick->needs_center = true;
+ 
+-		if (ctlr->imu_cal_accel_divisor[i] == 0) {
+-			ctlr->imu_cal_accel_divisor[i] = 1;
+-			divz++;
++	/* This is only possible if the model is valid but implausible */
++	if (!nintendo_stick_is_valid(stick))
++		stick->deadzone = model->deadzone;
++}
++
++static void joycon_request_stick(struct joycon_ctlr *ctlr,
++				 struct nintendo_stick *stick, bool left_stick)
++{
++	const char *name = left_stick ? "left" : "right";
++	struct nintendo_stick_model model;
++	int ret = -ENODATA;
++
++	stick->axial_deadzone = ctlr->ctlr_type == JOYCON_CTLR_TYPE_N64;
++
++	joycon_request_stick_model(ctlr, left_stick ? JC_STICK_PARAM_LEFT_ADDR :
++				   JC_STICK_PARAM_RIGHT_ADDR, &model, name);
++
++	if (ctlr->cal_format) {
++		if (!joycon_check_for_cal_magic(ctlr, left_stick ?
++						JC_CAL_USR_LEFT_MAGIC_ADDR :
++						JC_CAL_USR_RIGHT_MAGIC_ADDR)) {
++			ret = joycon_read_stick_calibration(ctlr, left_stick ?
++							    JC_CAL_USR_LEFT_DATA_ADDR :
++							    JC_CAL_USR_RIGHT_DATA_ADDR,
++							    &model, stick, left_stick);
++			if (ret)
++				hid_warn(ctlr->hdev,
++					 "ignoring bad user cal for %s stick; e=%d\n",
++					 name, ret);
++			else
++				hid_info(ctlr->hdev, "using user cal for %s stick\n",
++					 name);
+ 		}
+ 
+-		if (ctlr->imu_cal_gyro_divisor[i] == 0) {
+-			ctlr->imu_cal_gyro_divisor[i] = 1;
+-			divz++;
++		if (ret) {
++			ret = joycon_read_stick_calibration(ctlr, left_stick ?
++							    JC_CAL_FCT_DATA_LEFT_ADDR :
++							    JC_CAL_FCT_DATA_RIGHT_ADDR,
++							    &model, stick, left_stick);
++			if (!ret)
++				hid_info(ctlr->hdev, "using factory cal for %s stick\n",
++					 name);
+ 		}
+ 	}
+ 
+-	if (divz)
+-		hid_warn(ctlr->hdev, "inaccurate IMU divisors (%d)\n", divz);
++	if (ret) {
++		hid_warn(ctlr->hdev,
++			 "no valid cal for %s stick, assuming it's centered; e=%d\n",
++			 name, ret);
++		joycon_use_uncalibrated_stick(&model, stick);
++	}
++
++	hid_dbg(ctlr->hdev,
++		"%s stick: center=%u,%u x=+%u-%u y=+%u-%u deadzone=%u\n",
++		name, stick->center_x, stick->center_y,
++		stick->range_x[0], stick->range_x[1],
++		stick->range_y[0], stick->range_y[1], stick->deadzone);
+ }
+ 
+ static const s16 DFLT_ACCEL_OFFSET /*= 0*/;
+ static const s16 DFLT_ACCEL_SCALE = 16384;
+ static const s16 DFLT_GYRO_OFFSET /*= 0*/;
+ static const s16 DFLT_GYRO_SCALE  = 13371;
+-static int joycon_request_imu_calibration(struct joycon_ctlr *ctlr)
++
++/* Consoles reject IMU calibrations with any value outside of these ranges */
++static bool joycon_imu_cal_is_valid(const struct joycon_imu_cal *accel,
++				    const struct joycon_imu_cal *gyro)
+ {
+-	u16 imu_cal_addr = JC_IMU_CAL_FCT_DATA_ADDR;
++	int i;
++
++	for (i = 0; i < 3; i++) {
++		if (!in_range(accel->offset[i] + 3276, 0, 6553) ||
++		    !in_range(accel->scale[i], 14745, 3278) ||
++		    !in_range(gyro->offset[i] + 819, 0, 1639) ||
++		    !in_range(gyro->scale[i], 12034, 4835))
++			return false;
++	}
++
++	return true;
++}
++
++static int joycon_read_imu_calibration(struct joycon_ctlr *ctlr, u16 cal_addr)
++{
++	struct joycon_imu_cal accel;
++	struct joycon_imu_cal gyro;
+ 	u8 *raw_cal;
+ 	int ret;
+ 	int i;
+ 
+-	/* check if user calibration exists */
+-	if (!joycon_check_for_cal_magic(ctlr, JC_IMU_CAL_USR_MAGIC_ADDR)) {
+-		imu_cal_addr = JC_IMU_CAL_USR_DATA_ADDR;
+-		hid_info(ctlr->hdev, "using user cal for IMU\n");
+-	} else {
+-		hid_info(ctlr->hdev, "using factory cal for IMU\n");
++	ret = joycon_request_spi_flash_read(ctlr, cal_addr,
++					    JC_IMU_CAL_DATA_SIZE, &raw_cal);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < 3; i++) {
++		int j = i * 2;
++
++		accel.offset[i] = get_unaligned_le16(raw_cal + j);
++		accel.scale[i] = get_unaligned_le16(raw_cal + j + 6);
++		gyro.offset[i] = get_unaligned_le16(raw_cal + j + 12);
++		gyro.scale[i] = get_unaligned_le16(raw_cal + j + 18);
+ 	}
+ 
+-	/* request IMU calibration data */
++	if (!joycon_imu_cal_is_valid(&accel, &gyro))
++		return -EINVAL;
++
++	/* Some licensed controllers shipped with the wrong gyro scale */
++	if (ctlr->ctlr_type == JOYCON_CTLR_TYPE_LIC_PRO && gyro.scale[0] == 15535) {
++		for (i = 0; i < 3; i++)
++			gyro.scale[i] = 15335;
++	}
++
++	ctlr->accel_cal = accel;
++	ctlr->gyro_cal = gyro;
++
++	return 0;
++}
++
++static int joycon_request_imu_calibration(struct joycon_ctlr *ctlr)
++{
++	int ret = -ENOENT;
++	int i;
++
+ 	hid_dbg(ctlr->hdev, "requesting IMU cal data\n");
+-	ret = joycon_request_spi_flash_read(ctlr, imu_cal_addr,
+-					    JC_IMU_CAL_DATA_SIZE, &raw_cal);
++	if (!joycon_check_for_cal_magic(ctlr, JC_IMU_CAL_USR_MAGIC_ADDR)) {
++		ret = joycon_read_imu_calibration(ctlr, JC_IMU_CAL_USR_DATA_ADDR);
++		if (ret)
++			hid_warn(ctlr->hdev, "ignoring bad user cal for IMU; ret=%d\n",
++				 ret);
++		else
++			hid_info(ctlr->hdev, "using user cal for IMU\n");
++	}
++
++	if (ret) {
++		ret = joycon_read_imu_calibration(ctlr, JC_IMU_CAL_FCT_DATA_ADDR);
++		if (!ret)
++			hid_info(ctlr->hdev, "using factory cal for IMU\n");
++	}
++
+ 	if (ret) {
+ 		hid_warn(ctlr->hdev,
+ 			 "Failed to read IMU cal, using defaults; ret=%d\n",
+@@ -1308,22 +1560,9 @@ static int joycon_request_imu_calibration(struct joycon_ctlr *ctlr)
+ 			ctlr->gyro_cal.offset[i] = DFLT_GYRO_OFFSET;
+ 			ctlr->gyro_cal.scale[i] = DFLT_GYRO_SCALE;
+ 		}
+-		joycon_calc_imu_cal_divisors(ctlr);
+ 		return ret;
+ 	}
+ 
+-	/* IMU calibration parsing */
+-	for (i = 0; i < 3; i++) {
+-		int j = i * 2;
+-
+-		ctlr->accel_cal.offset[i] = get_unaligned_le16(raw_cal + j);
+-		ctlr->accel_cal.scale[i] = get_unaligned_le16(raw_cal + j + 6);
+-		ctlr->gyro_cal.offset[i] = get_unaligned_le16(raw_cal + j + 12);
+-		ctlr->gyro_cal.scale[i] = get_unaligned_le16(raw_cal + j + 18);
+-	}
+-
+-	joycon_calc_imu_cal_divisors(ctlr);
+-
+ 	hid_dbg(ctlr->hdev, "IMU calibration:\n"
+ 			    "a_o[0]=%d a_o[1]=%d a_o[2]=%d\n"
+ 			    "a_s[0]=%d a_s[1]=%d a_s[2]=%d\n"
+@@ -1384,24 +1623,6 @@ static int joycon_enable_imu(struct joycon_ctlr *ctlr)
+ 	return joycon_send_subcmd(ctlr, req, 1, HZ);
+ }
+ 
+-static s32 joycon_map_stick_val(struct joycon_stick_cal *cal, s32 val)
+-{
+-	s32 center = cal->center;
+-	s32 min = cal->min;
+-	s32 max = cal->max;
+-	s32 new_val;
+-
+-	if (val > center) {
+-		new_val = (val - center) * JC_MAX_STICK_MAG;
+-		new_val /= (max - center);
+-	} else {
+-		new_val = (center - val) * -JC_MAX_STICK_MAG;
+-		new_val /= (center - min);
+-	}
+-	new_val = clamp(new_val, (s32)-JC_MAX_STICK_MAG, (s32)JC_MAX_STICK_MAG);
+-	return new_val;
+-}
+-
+ static void joycon_input_report_parse_imu_data(struct joycon_ctlr *ctlr,
+ 					       struct joycon_input_report *rep,
+ 					       struct joycon_imu_data *imu_data)
+@@ -1423,161 +1644,72 @@ static void joycon_input_report_parse_imu_data(struct joycon_ctlr *ctlr,
+ 	}
+ }
+ 
++static s32 joycon_calibrate_gyro(struct joycon_ctlr *ctlr, int axis, s16 raw)
++{
++	s64 val = raw - ctlr->gyro_cal.offset[axis];
++
++	return div_s64(val * JC_IMU_GYRO_CAL_DPS * JC_IMU_GYRO_RES_PER_DPS,
++		       ctlr->gyro_cal.scale[axis]);
++}
++
++static s32 joycon_calibrate_accel(struct joycon_ctlr *ctlr, int axis, s16 raw)
++{
++	s32 val = raw * JC_IMU_ACCEL_CAL_MULT - ctlr->accel_cal.offset[axis];
++
++	return val * JC_IMU_ACCEL_RES_PER_G / ctlr->accel_cal.scale[axis];
++}
++
+ static void joycon_parse_imu_report(struct joycon_ctlr *ctlr,
+ 				    struct joycon_input_report *rep)
+ {
+-	struct joycon_imu_data imu_data[3] = {0}; /* 3 reports per packet */
++	struct joycon_imu_data imu_data[JC_IMU_SAMPLES_PER_REPORT] = {0};
+ 	struct input_dev *idev = ctlr->imu_input;
+ 	unsigned int msecs = jiffies_to_msecs(jiffies);
+-	unsigned int last_msecs = ctlr->imu_last_pkt_ms;
++	unsigned int elapsed; /* in samples */
++	unsigned int new_samples;
+ 	int i;
+ 	int value[6];
+ 
+ 	joycon_input_report_parse_imu_data(ctlr, rep, imu_data);
+ 
+ 	/*
+-	 * There are complexities surrounding how we determine the timestamps we
+-	 * associate with the samples we pass to userspace. The IMU input
+-	 * reports do not provide us with a good timestamp. There's a quickly
+-	 * incrementing 8-bit counter per input report, but it is not very
+-	 * useful for this purpose (it is not entirely clear what rate it
+-	 * increments at or if it varies based on packet push rate - more on
+-	 * the push rate below...).
+-	 *
+-	 * The reverse engineering work done on the joy-cons and pro controllers
+-	 * by the community seems to indicate the following:
+-	 * - The controller samples the IMU every 1.35ms. It then does some of
+-	 *   its own processing, probably averaging the samples out.
+-	 * - Each imu input report contains 3 IMU samples, (usually 5ms apart).
+-	 * - In the standard reporting mode (which this driver uses exclusively)
+-	 *   input reports are pushed from the controller as follows:
+-	 *      * joy-con (bluetooth): every 15 ms
+-	 *      * joy-cons (in charging grip via USB): every 15 ms
+-	 *      * pro controller (USB): every 15 ms
+-	 *      * pro controller (bluetooth): every 8 ms (this is the wildcard)
+-	 *
+-	 * Further complicating matters is that some bluetooth stacks are known
+-	 * to alter the controller's packet rate by hardcoding the bluetooth
+-	 * SSR for the switch controllers (android's stack currently sets the
+-	 * SSR to 11ms for both the joy-cons and pro controllers).
+-	 *
+-	 * In my own testing, I've discovered that my pro controller either
+-	 * reports IMU sample batches every 11ms or every 15ms. This rate is
+-	 * stable after connecting. It isn't 100% clear what determines this
+-	 * rate. Importantly, even when sending every 11ms, none of the samples
+-	 * are duplicates. This seems to indicate that the time deltas between
+-	 * reported samples can vary based on the input report rate.
+-	 *
+-	 * The solution employed in this driver is to keep track of the average
+-	 * time delta between IMU input reports. In testing, this value has
+-	 * proven to be stable, staying at 15ms or 11ms, though other hardware
+-	 * configurations and bluetooth stacks could potentially see other rates
+-	 * (hopefully this will become more clear as more people use the
+-	 * driver).
+-	 *
+-	 * Keeping track of the average report delta allows us to submit our
+-	 * timestamps to userspace based on that. Each report contains 3
+-	 * samples, so the IMU sampling rate should be avg_time_delta/3. We can
+-	 * also use this average to detect events where we have dropped a
+-	 * packet. The userspace timestamp for the samples will be adjusted
+-	 * accordingly to prevent unwanted behvaior.
++	 * Reports always have the latest 3 samples, with the newest one first,
++	 * regardless of how often they're sent. If less than 15ms has passed
++	 * since the last report, some of the samples were already in it, and if
++	 * more has passed, some samples were lost.
+ 	 */
+ 	if (!ctlr->imu_first_packet_received) {
+ 		ctlr->imu_timestamp_us = 0;
+-		ctlr->imu_delta_samples_count = 0;
+-		ctlr->imu_delta_samples_sum = 0;
+-		ctlr->imu_avg_delta_ms = JC_IMU_DFLT_AVG_DELTA_MS;
+ 		ctlr->imu_first_packet_received = true;
++		elapsed = JC_IMU_SAMPLES_PER_REPORT;
++	} else if (ctlr->fw_version >= JC_IMU_TIMER_MIN_FW) {
++		elapsed = (u8)(rep->timer - ctlr->imu_last_timer);
+ 	} else {
+-		unsigned int delta = msecs - last_msecs;
+-		unsigned int dropped_pkts;
+-		unsigned int dropped_threshold;
+-
+-		/* avg imu report delta housekeeping */
+-		ctlr->imu_delta_samples_sum += delta;
+-		ctlr->imu_delta_samples_count++;
+-		if (ctlr->imu_delta_samples_count >=
+-		    JC_IMU_SAMPLES_PER_DELTA_AVG) {
+-			ctlr->imu_avg_delta_ms = ctlr->imu_delta_samples_sum /
+-						 ctlr->imu_delta_samples_count;
+-			ctlr->imu_delta_samples_count = 0;
+-			ctlr->imu_delta_samples_sum = 0;
+-		}
+-
+-		/* don't ever want divide by zero shenanigans */
+-		if (ctlr->imu_avg_delta_ms == 0) {
+-			ctlr->imu_avg_delta_ms = 1;
+-			hid_warn(ctlr->hdev, "calculated avg imu delta of 0\n");
+-		}
+-
+-		/* useful for debugging IMU sample rate */
+-		hid_dbg(ctlr->hdev,
+-			"imu_report: ms=%u last_ms=%u delta=%u avg_delta=%u\n",
+-			msecs, last_msecs, delta, ctlr->imu_avg_delta_ms);
+-
+-		/* check if any packets have been dropped */
+-		dropped_threshold = ctlr->imu_avg_delta_ms * 3 / 2;
+-		dropped_pkts = (delta - min(delta, dropped_threshold)) /
+-				ctlr->imu_avg_delta_ms;
+-		if (dropped_pkts > JC_IMU_DROPPED_PKT_WARNING) {
+-			hid_warn_ratelimited(ctlr->hdev,
+-				 "compensating for %u dropped IMU reports\n",
+-				 dropped_pkts);
+-			hid_warn_ratelimited(ctlr->hdev,
+-				 "delta=%u avg_delta=%u\n",
+-				 delta, ctlr->imu_avg_delta_ms);
+-		}
++		elapsed = (msecs - ctlr->imu_last_pkt_ms + 1) / JC_IMU_SAMPLE_MS;
+ 	}
++	ctlr->imu_last_timer = rep->timer;
+ 	ctlr->imu_last_pkt_ms = msecs;
+ 
+-	/* Each IMU input report contains three samples */
+-	for (i = 0; i < 3; i++) {
++	new_samples = min_t(unsigned int, elapsed, JC_IMU_SAMPLES_PER_REPORT);
++	if (elapsed - new_samples > JC_IMU_DROPPED_SAMPLE_WARNING)
++		hid_warn_ratelimited(ctlr->hdev,
++				     "compensating for %u dropped IMU samples\n",
++				     elapsed - new_samples);
++
++	ctlr->imu_timestamp_us += (elapsed - new_samples) *
++				  JC_IMU_SAMPLE_MS * USEC_PER_MSEC;
++
++	for (i = new_samples - 1; i >= 0; i--) {
++		ctlr->imu_timestamp_us += JC_IMU_SAMPLE_MS * USEC_PER_MSEC;
+ 		input_event(idev, EV_MSC, MSC_TIMESTAMP,
+ 			    ctlr->imu_timestamp_us);
+ 
+-		/*
+-		 * These calculations (which use the controller's calibration
+-		 * settings to improve the final values) are based on those
+-		 * found in the community's reverse-engineering repo (linked at
+-		 * top of driver). For hid-nintendo, we make sure that the final
+-		 * value given to userspace is always in terms of the axis
+-		 * resolution we provided.
+-		 *
+-		 * Currently only the gyro calculations subtract the calibration
+-		 * offsets from the raw value itself. In testing, doing the same
+-		 * for the accelerometer raw values decreased accuracy.
+-		 *
+-		 * Note that the gyro values are multiplied by the
+-		 * precision-saving scaling factor to prevent large inaccuracies
+-		 * due to truncation of the resolution value which would
+-		 * otherwise occur. To prevent overflow (without resorting to 64
+-		 * bit integer math), the mult_frac macro is used.
+-		 */
+-		value[0] = mult_frac((JC_IMU_PREC_RANGE_SCALE *
+-				      (imu_data[i].gyro_x -
+-				       ctlr->gyro_cal.offset[0])),
+-				     ctlr->gyro_cal.scale[0],
+-				     ctlr->imu_cal_gyro_divisor[0]);
+-		value[1] = mult_frac((JC_IMU_PREC_RANGE_SCALE *
+-				      (imu_data[i].gyro_y -
+-				       ctlr->gyro_cal.offset[1])),
+-				     ctlr->gyro_cal.scale[1],
+-				     ctlr->imu_cal_gyro_divisor[1]);
+-		value[2] = mult_frac((JC_IMU_PREC_RANGE_SCALE *
+-				      (imu_data[i].gyro_z -
+-				       ctlr->gyro_cal.offset[2])),
+-				     ctlr->gyro_cal.scale[2],
+-				     ctlr->imu_cal_gyro_divisor[2]);
+-
+-		value[3] = ((s32)imu_data[i].accel_x *
+-			    ctlr->accel_cal.scale[0]) /
+-			    ctlr->imu_cal_accel_divisor[0];
+-		value[4] = ((s32)imu_data[i].accel_y *
+-			    ctlr->accel_cal.scale[1]) /
+-			    ctlr->imu_cal_accel_divisor[1];
+-		value[5] = ((s32)imu_data[i].accel_z *
+-			    ctlr->accel_cal.scale[2]) /
+-			    ctlr->imu_cal_accel_divisor[2];
++		value[0] = joycon_calibrate_gyro(ctlr, 0, imu_data[i].gyro_x);
++		value[1] = joycon_calibrate_gyro(ctlr, 1, imu_data[i].gyro_y);
++		value[2] = joycon_calibrate_gyro(ctlr, 2, imu_data[i].gyro_z);
++		value[3] = joycon_calibrate_accel(ctlr, 0, imu_data[i].accel_x);
++		value[4] = joycon_calibrate_accel(ctlr, 1, imu_data[i].accel_y);
++		value[5] = joycon_calibrate_accel(ctlr, 2, imu_data[i].accel_z);
+ 
+ 		hid_dbg(ctlr->hdev, "raw_gyro: g_x=%d g_y=%d g_z=%d\n",
+ 			imu_data[i].gyro_x, imu_data[i].gyro_y,
+@@ -1614,8 +1746,6 @@ static void joycon_parse_imu_report(struct joycon_ctlr *ctlr,
+ 		input_report_abs(idev, ABS_Y, value[4]);
+ 		input_report_abs(idev, ABS_Z, value[5]);
+ 		input_sync(idev);
+-		/* convert to micros and divide by 3 (3 samples per report). */
+-		ctlr->imu_timestamp_us += ctlr->imu_avg_delta_ms * 1000 / 3;
+ 	}
+ }
+ 
+@@ -1692,11 +1822,10 @@ static void joycon_report_left_stick(struct joycon_ctlr *ctlr,
+ 	raw_x = hid_field_extract(ctlr->hdev, rep->left_stick, 0, 12);
+ 	raw_y = hid_field_extract(ctlr->hdev, rep->left_stick + 1, 4, 12);
+ 
+-	x = joycon_map_stick_val(&ctlr->left_stick_cal_x, raw_x);
+-	y = -joycon_map_stick_val(&ctlr->left_stick_cal_y, raw_y);
++	nintendo_stick_process(&ctlr->left_stick, raw_x, raw_y, &x, &y);
+ 
+ 	input_report_abs(ctlr->input, ABS_X, x);
+-	input_report_abs(ctlr->input, ABS_Y, y);
++	input_report_abs(ctlr->input, ABS_Y, -y);
+ }
+ 
+ static void joycon_report_right_stick(struct joycon_ctlr *ctlr,
+@@ -1710,11 +1839,10 @@ static void joycon_report_right_stick(struct joycon_ctlr *ctlr,
+ 	raw_x = hid_field_extract(ctlr->hdev, rep->right_stick, 0, 12);
+ 	raw_y = hid_field_extract(ctlr->hdev, rep->right_stick + 1, 4, 12);
+ 
+-	x = joycon_map_stick_val(&ctlr->right_stick_cal_x, raw_x);
+-	y = -joycon_map_stick_val(&ctlr->right_stick_cal_y, raw_y);
++	nintendo_stick_process(&ctlr->right_stick, raw_x, raw_y, &x, &y);
+ 
+ 	input_report_abs(ctlr->input, ABS_RX, x);
+-	input_report_abs(ctlr->input, ABS_RY, y);
++	input_report_abs(ctlr->input, ABS_RY, -y);
+ }
+ 
+ static void joycon_report_dpad(struct joycon_ctlr *ctlr,
+@@ -1917,36 +2045,64 @@ static struct joycon_rumble_freq_data joycon_find_rumble_freq(u16 freq)
+ 	return data[i];
+ }
+ 
+-static struct joycon_rumble_amp_data joycon_find_rumble_amp(u16 amp)
++static u32 joycon_rumble_gain(struct joycon_ctlr *ctlr, u16 freq)
+ {
+-	const size_t length = ARRAY_SIZE(joycon_rumble_amplitudes);
+-	const struct joycon_rumble_amp_data *data = joycon_rumble_amplitudes;
+-	int i = 0;
++	const struct joycon_rumble_gain *gains = joycon_rumble_gains;
++	size_t length = ARRAY_SIZE(joycon_rumble_gains);
++	int i;
+ 
+-	if (amp > data[0].amp) {
+-		for (i = 1; i < length - 1; i++) {
+-			if (amp > data[i - 1].amp && amp <= data[i].amp)
+-				break;
+-		}
++	if (ctlr->ctlr_type == JOYCON_CTLR_TYPE_PRO) {
++		gains = procon_rumble_gains;
++		length = ARRAY_SIZE(procon_rumble_gains);
+ 	}
+ 
+-	return data[i];
++	if (freq < gains[0].freq)
++		return JC_RUMBLE_GAIN_ONE;
++
++	for (i = 1; i < length; i++) {
++		if (freq < gains[i].freq)
++			return gains[i - 1].gain + (freq - gains[i - 1].freq) *
++			       (gains[i].gain - gains[i - 1].gain) /
++			       (gains[i].freq - gains[i - 1].freq);
++	}
++
++	return gains[length - 1].gain;
+ }
+ 
+-static void joycon_encode_rumble(u8 *data, u16 freq_low, u16 freq_high, u16 amp)
++static u8 joycon_encode_rumble_amp(struct joycon_ctlr *ctlr, u16 freq, u16 amp,
++				   u32 sum)
++{
++	u64 limited = div_u64(amp * JC_RUMBLE_MAX_AMP, max(sum, U16_MAX));
++	int code = 0;
++
++	limited = div_u64(limited * joycon_rumble_gain(ctlr, freq),
++			  JC_RUMBLE_GAIN_ONE) >> JC_RUMBLE_AMP_SHIFT;
++
++	while (code < ARRAY_SIZE(joycon_rumble_amp_thresholds) &&
++	       limited >= joycon_rumble_amp_thresholds[code])
++		code++;
++
++	return code;
++}
++
++static void joycon_encode_rumble(struct joycon_ctlr *ctlr, u8 *data,
++				 u16 freq_low, u16 freq_high, u16 amp)
+ {
+ 	struct joycon_rumble_freq_data freq_data_low;
+ 	struct joycon_rumble_freq_data freq_data_high;
+-	struct joycon_rumble_amp_data amp_data;
++	u8 amp_low;
++	u8 amp_high;
+ 
+ 	freq_data_low = joycon_find_rumble_freq(freq_low);
+ 	freq_data_high = joycon_find_rumble_freq(freq_high);
+-	amp_data = joycon_find_rumble_amp(amp);
++	/* Both frequencies share one actuator, and so one limit */
++	amp_low = joycon_encode_rumble_amp(ctlr, freq_low, amp, amp * 2);
++	amp_high = joycon_encode_rumble_amp(ctlr, freq_high, amp, amp * 2);
+ 
+ 	data[0] = (freq_data_high.high >> 8) & 0xFF;
+-	data[1] = (freq_data_high.high & 0xFF) + amp_data.high;
+-	data[2] = freq_data_low.low + ((amp_data.low >> 8) & 0xFF);
+-	data[3] = amp_data.low & 0xFF;
++	data[1] = (freq_data_high.high & 0xFF) + (amp_high << 1);
++	data[2] = freq_data_low.low + ((amp_low & 1) << 7);
++	data[3] = 0x40 | (amp_low >> 1);
+ }
+ 
+ static const u16 JOYCON_MAX_RUMBLE_HIGH_FREQ	= 1253;
+@@ -1978,7 +2134,6 @@ static int joycon_set_rumble(struct joycon_ctlr *ctlr, u16 amp_r, u16 amp_l,
+ 			     bool schedule_now)
+ {
+ 	u8 data[JC_RUMBLE_DATA_SIZE];
+-	u16 amp;
+ 	u16 freq_r_low;
+ 	u16 freq_r_high;
+ 	u16 freq_l_low;
+@@ -1996,13 +2151,17 @@ static int joycon_set_rumble(struct joycon_ctlr *ctlr, u16 amp_r, u16 amp_l,
+ 		ctlr->rumble_zero_countdown = JC_RUMBLE_ZERO_AMP_PKT_CNT;
+ 	spin_unlock_irqrestore(&ctlr->lock, flags);
+ 
+-	/* right joy-con */
+-	amp = amp_r * (u32)joycon_max_rumble_amp / 65535;
+-	joycon_encode_rumble(data + 4, freq_r_low, freq_r_high, amp);
++	if (ctlr->ctlr_type == JOYCON_CTLR_TYPE_N64) {
++		memcpy(data, amp_l || amp_r ? n64_rumble_on : joycon_rumble_neutral,
++		       sizeof(n64_rumble_on));
++		memcpy(data + 4, joycon_rumble_neutral, sizeof(joycon_rumble_neutral));
++	} else {
++		/* right joy-con */
++		joycon_encode_rumble(ctlr, data + 4, freq_r_low, freq_r_high, amp_r);
+ 
+-	/* left joy-con */
+-	amp = amp_l * (u32)joycon_max_rumble_amp / 65535;
+-	joycon_encode_rumble(data, freq_l_low, freq_l_high, amp);
++		/* left joy-con */
++		joycon_encode_rumble(ctlr, data, freq_l_low, freq_l_high, amp_l);
++	}
+ 
+ 	spin_lock_irqsave(&ctlr->lock, flags);
+ 
+@@ -2517,7 +2676,12 @@ static int joycon_read_info(struct joycon_ctlr *ctlr)
+ 	 * and bluetooth.
+ 	 */
+ 	ctlr->ctlr_type = report->subcmd_reply.data[2];
+-	hid_dbg(ctlr->hdev, "controller type = 0x%02X\n", ctlr->ctlr_type);
++	ctlr->fw_version = JC_FW_VERSION(report->subcmd_reply.data[0],
++					 report->subcmd_reply.data[1]);
++	ctlr->cal_format = report->subcmd_reply.data[11];
++	hid_dbg(ctlr->hdev, "controller type = 0x%02X, firmware %u.%u, calibration format %u\n",
++		ctlr->ctlr_type, ctlr->fw_version >> 16,
++		ctlr->fw_version & 0xffff, ctlr->cal_format);
+ 
+ 	return 0;
+ }
+@@ -2566,31 +2730,20 @@ static int joycon_init(struct hid_device *hdev)
+ 	}
+ 
+ 	if (joycon_has_joysticks(ctlr)) {
+-		/* get controller calibration data, and parse it */
+ 		if (ctlr->ctlr_type == JOYCON_CTLR_TYPE_LIC_PRO) {
++			const struct nintendo_stick_model *model =
++				joycon_default_stick_model(ctlr);
++
+ 			/*
+ 			 * Licensed controllers may have incompatible SPI flash
+-			 * layouts. Use default calibration values.
++			 * layouts, so don't try to read the calibration.
+ 			 */
+ 			hid_info(hdev, "using default cal for licensed controller\n");
+-			joycon_use_default_calibration(hdev,
+-						       &ctlr->left_stick_cal_x,
+-						       &ctlr->left_stick_cal_y,
+-						       "left", 0);
+-			joycon_use_default_calibration(hdev,
+-						       &ctlr->right_stick_cal_x,
+-						       &ctlr->right_stick_cal_y,
+-						       "right", 0);
++			joycon_use_uncalibrated_stick(model, &ctlr->left_stick);
++			joycon_use_uncalibrated_stick(model, &ctlr->right_stick);
+ 		} else {
+-			ret = joycon_request_calibration(ctlr);
+-			if (ret) {
+-				/*
+-				 * We can function with default calibration, but
+-				 * it may be inaccurate. Provide a warning, and
+-				 * continue on.
+-				 */
+-				hid_warn(hdev, "Analog stick positions may be inaccurate\n");
+-			}
++			joycon_request_stick(ctlr, &ctlr->left_stick, true);
++			joycon_request_stick(ctlr, &ctlr->right_stick, false);
+ 		}
+ 	}
+ 
+@@ -2966,27 +3119,96 @@ static int joycon_suspend(struct hid_device *hdev, pm_message_t message)
+ #define NS2_BTN_GC_C		NS2_BTN3_C
+ 
+ #define NS2_TRIGGER_RANGE	4095
+-#define NS2_AXIS_MIN		-32768
+-#define NS2_AXIS_MAX		32767
++/* Raw trigger travel past the zero point that is ignored, then the rest */
++#define NS2_TRIGGER_DEADZONE	30
++#define NS2_TRIGGER_TRAVEL	150
++
++#define NS2_AXIS_MIN		(-NINTENDO_STICK_MAX)
++#define NS2_AXIS_MAX		NINTENDO_STICK_MAX
+ 
+ #define NS2_MAX_PLAYER_ID	8
+ 
+ #define NS2_MAX_INIT_RETRIES	4
+ 
++#define NS2_FLASH_ADDR_DEVICE_INFO		0x13000
+ #define NS2_FLASH_ADDR_SERIAL			0x13002
++#define NS2_FLASH_ADDR_GYRO_BIAS		0x13040
++#define NS2_FLASH_ADDR_RUMBLE_PARAMS		0x13060
++#define NS2_FLASH_ADDR_PRIMARY_MODEL		0x13080
+ #define NS2_FLASH_ADDR_FACTORY_PRIMARY_CALIB	0x130a8
++#define NS2_FLASH_ADDR_SECONDARY_MODEL		0x130c0
+ #define NS2_FLASH_ADDR_FACTORY_SECONDARY_CALIB	0x130e8
++#define NS2_FLASH_ADDR_ACCEL_REFERENCE		0x13100
+ #define NS2_FLASH_ADDR_FACTORY_TRIGGER_CALIB	0x13140
+ #define NS2_FLASH_ADDR_USER_PRIMARY_CALIB	0x1fc040
+ #define NS2_FLASH_ADDR_USER_SECONDARY_CALIB	0x1fc080
+ 
+ #define NS2_FLASH_SIZE_SERIAL 0x10
++#define NS2_FLASH_SIZE_DEVICE_INFO 0x18
++#define NS2_FLASH_SIZE_GYRO_BIAS 0x10
++#define NS2_FLASH_SIZE_RUMBLE_PARAMS 0x20
++#define NS2_FLASH_SIZE_ACCEL_REFERENCE 0x18
++#define NS2_FLASH_SIZE_STICK_MODEL 0x28
+ #define NS2_FLASH_SIZE_FACTORY_AXIS_CALIB 9
+ #define NS2_FLASH_SIZE_FACTORY_TRIGGER_CALIB 2
+ #define NS2_FLASH_SIZE_USER_AXIS_CALIB 11
+ 
+ #define NS2_USER_CALIB_MAGIC 0xa1b2
+ 
++/* These sticks are gated, so consoles use a fixed range for them */
++#define NS2_GC_PRIMARY_RANGE	857
++#define NS2_GC_SECONDARY_RANGE	714
++
++#define NS2_HW_REVISION_OFFSET	0x16
++/* This Joy-Con 2 revision stores its IMU calibration with rotated axes */
++#define NS2_HW_REVISION_ROTATED_IMU	0x0701
++
++/* Offsets of the rumble status in the native reports, including the report ID */
++#define NS2_STATUS_OFFSET	12
++#define NS2_STATUS_OFFSET_JC	9
++#define NS2_STATUS_HIGH_TEMP	BIT(7)
++
++/*
++ * Offsets of the IMU data's length in the native reports, including the report
++ * ID. The data follows it, and its length depends on its format, but there's
++ * always space for the longest one.
++ */
++#define NS2_IMU_OFFSET		15
++#define NS2_IMU_OFFSET_JCR	16
++#define NS2_IMU_DATA_SIZE	40
++
++#define NS2_IMU_CONFIG_SIZE		21
++#define NS2_IMU_CONFIG_SIZE_FINE	29
++#define NS2_IMU_SAMPLES_UNKNOWN		0xfff
++#define NS2_IMU_COUNTER_MASK		0xfff
++#define NS2_IMU_NO_OFFSET		3
++/* IMUs of this type need their FIFO to be reset on older firmware */
++#define NS2_IMU_TYPE_FIFO_RESET		3
++#define NS2_IMU_REG_FIFO_CTRL		0x0a
++#define NS2_IMU_REG_FIFO_STATUS		0x1b
++#define NS2_IMU_REG_READ		BIT(7)
++#define NS2_IMU_FIFO_MODE_MASK		GENMASK(2, 0)
++#define NS2_IMU_FIFO_CONTINUOUS		6
++
++#define NS2_IMU_ACCEL_RES_PER_G		16384
++#define NS2_IMU_GYRO_RES_PER_DPS	JC_IMU_GYRO_RES_PER_DPS
++/* The above, converted to radians */
++#define NS2_IMU_GYRO_RES_PER_RAD	816293
++/* Accelerations are in units of 1/2^16 m/s^2 */
++#define NS2_ACCEL_ONE			(1 << 16)
++#define NS2_ACCEL_MAX_RANGE		(1000 * NS2_ACCEL_ONE)
++#define NS2_STANDARD_GRAVITY_X100000	980665
++#define NS2_ACCEL_DFLT_FINE_RANGE	1285377 /* 2 G */
++/* Rotation speeds are in units of 1/2^24 rad/s */
++#define NS2_GYRO_ONE			(1 << 24)
++#define NS2_GYRO_2PI			105414357
++#define NS2_GYRO_DFLT_FINE_RANGE	146408832 /* 500 dps */
++#define NS2_GYRO_MAX_BIAS		12883978 /* 44 dps */
++#define NS2_GYRO_BIAS_MAX_TEMP		60
++/* Rotations are in units of 1/2^30, as radians or as parts of a quaternion */
++#define NS2_ROT_SHIFT			30
++#define NS2_ROT_ONE			(1LL << NS2_ROT_SHIFT)
++
+ #define NS2_FEATURE_BUTTONS	BIT(0)
+ #define NS2_FEATURE_ANALOG	BIT(1)
+ #define NS2_FEATURE_IMU		BIT(2)
+@@ -3013,6 +3235,7 @@ enum switch2_subcmd_feature_select {
+ 	NS2_SUBCMD_FEATSEL_CLEAR_MASK = 0x3,
+ 	NS2_SUBCMD_FEATSEL_ENABLE = 0x4,
+ 	NS2_SUBCMD_FEATSEL_DISABLE = 0x5,
++	NS2_SUBCMD_FEATSEL_TRANSFER = 0x6,
+ };
+ 
+ enum switch2_subcmd_grip {
+@@ -3032,6 +3255,15 @@ enum switch2_subcmd_led {
+ 	NS2_SUBCMD_LED_BLINK = 0x8,
+ };
+ 
++enum switch2_subcmd_vibrate {
++	NS2_SUBCMD_VIBRATE_SET_PARAMS = 0x8,
++};
++
++enum switch2_subcmd_imu {
++	NS2_SUBCMD_IMU_GET_INFO = 0x1,
++	NS2_SUBCMD_IMU_GET_CONFIG = 0x3,
++};
++
+ enum switch2_subcmd_fw_info {
+ 	NS2_SUBCMD_FW_INFO_GET = 0x1,
+ };
+@@ -3054,14 +3286,26 @@ enum switch2_report_id {
+ enum switch2_init_step {
+ 	NS2_INIT_READ_SERIAL,
+ 	NS2_INIT_GET_FIRMWARE_INFO,
++	NS2_INIT_READ_DEVICE_INFO,
++	NS2_INIT_READ_PRIMARY_MODEL,
++	NS2_INIT_READ_SECONDARY_MODEL,
+ 	NS2_INIT_READ_FACTORY_PRIMARY_CALIB,
+ 	NS2_INIT_READ_FACTORY_SECONDARY_CALIB,
+ 	NS2_INIT_READ_FACTORY_TRIGGER_CALIB,
+ 	NS2_INIT_READ_USER_PRIMARY_CALIB,
+ 	NS2_INIT_READ_USER_SECONDARY_CALIB,
++	NS2_INIT_READ_GYRO_BIAS,
++	NS2_INIT_READ_ACCEL_REFERENCE,
++	NS2_INIT_READ_RUMBLE_PARAMS,
+ 	NS2_INIT_SET_FEATURE_MASK,
++	NS2_INIT_GET_IMU_CONFIG,
++	NS2_INIT_SET_RUMBLE_PARAMS,
++	NS2_INIT_GET_IMU_INFO,
++	NS2_INIT_READ_IMU_FIFO_CTRL,
++	NS2_INIT_STOP_IMU_FIFO,
++	NS2_INIT_READ_IMU_FIFO_STATUS,
++	NS2_INIT_START_IMU_FIFO,
+ 	NS2_INIT_ENABLE_FEATURES,
+-	NS2_INIT_ENABLE_RUMBLE,
+ 	NS2_INIT_GRIP_BUTTONS,
+ 	NS2_INIT_REPORT_FORMAT,
+ 	NS2_INIT_INPUT,
+@@ -3100,6 +3344,36 @@ struct switch2_hd_rumble {
+ 	uint16_t lo_amp : 10;
+ } __packed;
+ 
++struct switch2_hd_rumble_state {
++	uint16_t weak;
++	uint16_t strong;
++	/* The limited amplitudes in the previous frame */
++	uint32_t prev_hi;
++	uint32_t prev_lo;
++};
++
++struct switch2_quat {
++	/* X, Y, Z, W */
++	int64_t v[4];
++};
++
++struct switch2_imu {
++	bool configured;
++	uint32_t period_us;
++	/* The normal range followed by the fine range */
++	uint32_t accel_range[2];
++	uint32_t gyro_range[2];
++	int32_t gyro_bias[3];
++
++	/* Don't decode anything until it's known that no offset is applied */
++	bool synced;
++	bool started;
++	bool pose_valid;
++	struct switch2_quat pose;
++	uint32_t counter; /* in samples */
++	int64_t last_sample_us; /* estimated host time of the last sample */
++};
++
+ struct switch2_erm_rumble {
+ 	uint16_t error;
+ 	uint16_t amplitude;
+@@ -3122,9 +3396,27 @@ struct switch2_controller {
+ 	char serial[NS2_FLASH_SIZE_SERIAL + 1];
+ 	struct switch2_version_info version;
+ 
+-	struct switch2_stick_calibration stick_calib[2];
++	struct nintendo_stick_model stick_model[2];
++	struct switch2_stick_calibration factory_calib[2];
++	struct switch2_stick_calibration user_calib[2];
++	struct nintendo_stick sticks[2];
+ 	uint8_t lt_zero;
+ 	uint8_t rt_zero;
++	bool trigger_zero_valid;
++	bool high_temp;
++
++	uint16_t hw_revision;
++	uint8_t rumble_params[8];
++
++	struct input_dev __rcu *imu_input;
++	char imu_name[80];
++	struct switch2_imu imu;
++	uint8_t imu_type;
++	uint8_t imu_fifo_ctrl;
++	uint8_t gyro_bias_data[NS2_FLASH_SIZE_GYRO_BIAS];
++	uint8_t accel_reference_data[NS2_FLASH_SIZE_ACCEL_REFERENCE];
++	bool gyro_bias_valid;
++	bool accel_reference_valid;
+ 
+ 	uint32_t player_id;
+ 	struct led_classdev *leds;
+@@ -3133,7 +3425,8 @@ struct switch2_controller {
+ 	spinlock_t rumble_lock;
+ 	uint8_t rumble_seq;
+ 	union {
+-		struct switch2_hd_rumble hd;
++		/* One for each actuator, with the left one first if there are two */
++		struct switch2_hd_rumble_state hd[2];
+ 		struct switch2_erm_rumble sd;
+ 	} rumble;
+ 	uint64_t last_rumble_work;
+@@ -3149,23 +3442,58 @@ enum gc_rumble {
+ };
+ 
+ /*
+- * The highest rumble level for "HD Rumble" is strong enough to potentially damage the controller,
+- * and also leaves your hands feeling like melted jelly, so we set a semi-arbitrary scaling factor
+- * to artificially limit the maximum for safety and comfort. It is currently unknown if the Switch
+- * 2 itself does something similar, but it's quite likely.
+- *
+- * This value must be between 0 and 1024, otherwise the math below will overflow.
++ * Values used to simulate the "rumble" sensation of an eccentric rotating mass
++ * type haptic motor on the Switch 2 controllers' linear resonant actuator type
++ * haptics. A frequency of f Hz is encoded as 96 * log2(f / 110) + 333.
+  */
+-#define RUMBLE_MAX 450u
++#define RUMBLE_HI_FREQ 0x187 /* 167 Hz */
++#define RUMBLE_LO_FREQ 0x112 /* 72 Hz */
++
++#define RUMBLE_AMP_MAX 1023u
++
++#if IS_ENABLED(CONFIG_NINTENDO_FF)
++/* Fixed point representation of 1.0 for the amplitude calculations */
++#define RUMBLE_ONE 10000000u
++/* Limit on the combined amplitude of both frequencies */
++#define RUMBLE_SUM_MAX 9800000u
++#define RUMBLE_SUM_MIN 100000u
++/* If only one frequency is used, the other one is kept at this amplitude */
++#define RUMBLE_KEEPALIVE 20000u
++/* Going from below this amplitude to at least this much counts as starting */
++#define RUMBLE_START 300000u
+ 
+ /*
+- * Semi-arbitrary values used to simulate the "rumble" sensation of an eccentric rotating
+- * mass type haptic motor on the Switch 2 controllers' linear resonant actuator type haptics.
+- *
+- * The units used are unknown, but the values must be between 0 and 1023.
++ * Too high an amplitude can damage the actuators, and how high is too high
++ * depends on the frequency, so these must be changed along with the
++ * frequencies above. These are the output amplitudes for input amplitudes just
++ * above 0, and of 0.1, 0.5, and 1. The last is also the limit. Inputs up to the
++ * minimum are too weak to produce any output.
+  */
+-#define RUMBLE_HI_FREQ 0x187
+-#define RUMBLE_LO_FREQ 0x112
++struct switch2_rumble_curve {
++	uint32_t min;
++	uint32_t amp[4];
++};
++
++struct switch2_rumble_limits {
++	struct switch2_rumble_curve hi;
++	struct switch2_rumble_curve lo;
++	/* Frequencies below 160 Hz are boosted for one frame when they start */
++	bool boost_lo;
++};
++
++static const uint32_t switch2_rumble_curve_input[] = { 0, 1000000, 5000000, RUMBLE_ONE };
++
++static const struct switch2_rumble_limits switch2_joycon_rumble_limits = {
++	.hi = { 0, { 0, 846177, 4230884, 8461769 } },
++	.lo = { 0, { 0, 643060, 3215300, 6430600 } },
++};
++
++static const struct switch2_rumble_limits switch2_procon_rumble_limits = {
++	.hi = { 15000, { 25189, 1439080, 6216115, 9168766 } },
++	.lo = { 57235, { 41847, 965575, 3769453, 7562265 } },
++	.boost_lo = true,
++};
++#endif
+ 
+ static DEFINE_MUTEX(switch2_controllers_lock);
+ static LIST_HEAD(switch2_controllers);
+@@ -3209,8 +3537,8 @@ static const struct switch2_ctlr_button_mapping ns2_left_joycon_button_unified_m
+ };
+ 
+ static const struct switch2_ctlr_button_mapping ns2_right_joycon_button_mappings[] = {
+-	{ BTN_SOUTH,	0, NS2_BTNR_A,		},
+-	{ BTN_EAST,	0, NS2_BTNR_B,		},
++	{ BTN_EAST,	0, NS2_BTNR_A,		},
++	{ BTN_SOUTH,	0, NS2_BTNR_B,		},
+ 	{ BTN_NORTH,	0, NS2_BTNR_X,		},
+ 	{ BTN_WEST,	0, NS2_BTNR_Y,		},
+ 	{ BTN_TR,	0, NS2_BTNR_R,		},
+@@ -3226,8 +3554,8 @@ static const struct switch2_ctlr_button_mapping ns2_right_joycon_button_mappings
+ };
+ 
+ static const struct switch2_ctlr_button_mapping ns2_right_joycon_button_unified_mappings[] = {
+-	{ BTN_SOUTH,	0, NS2_BTN_U1_A,	},
+-	{ BTN_EAST,	0, NS2_BTN_U1_B,	},
++	{ BTN_EAST,	0, NS2_BTN_U1_A,	},
++	{ BTN_SOUTH,	0, NS2_BTN_U1_B,	},
+ 	{ BTN_NORTH,	0, NS2_BTN_U1_X,	},
+ 	{ BTN_WEST,	0, NS2_BTN_U1_Y,	},
+ 	{ BTN_TR,	0, NS2_BTN_U1_R,	},
+@@ -3243,8 +3571,8 @@ static const struct switch2_ctlr_button_mapping ns2_right_joycon_button_unified_
+ };
+ 
+ static const struct switch2_ctlr_button_mapping ns2_procon_mappings[] = {
+-	{ BTN_SOUTH,	0, NS2_BTNR_A,		},
+-	{ BTN_EAST,	0, NS2_BTNR_B,		},
++	{ BTN_EAST,	0, NS2_BTNR_A,		},
++	{ BTN_SOUTH,	0, NS2_BTNR_B,		},
+ 	{ BTN_NORTH,	0, NS2_BTNR_X,		},
+ 	{ BTN_WEST,	0, NS2_BTNR_Y,		},
+ 	{ BTN_TL,	1, NS2_BTNL_L,		},
+@@ -3264,8 +3592,8 @@ static const struct switch2_ctlr_button_mapping ns2_procon_mappings[] = {
+ };
+ 
+ static const struct switch2_ctlr_button_mapping ns2_procon_unified_mappings[] = {
+-	{ BTN_SOUTH,	0, NS2_BTN_U1_A,	},
+-	{ BTN_EAST,	0, NS2_BTN_U1_B,	},
++	{ BTN_EAST,	0, NS2_BTN_U1_A,	},
++	{ BTN_SOUTH,	0, NS2_BTN_U1_B,	},
+ 	{ BTN_NORTH,	0, NS2_BTN_U1_X,	},
+ 	{ BTN_WEST,	0, NS2_BTN_U1_Y,	},
+ 	{ BTN_TL,	2, NS2_BTN_U3_L,	},
+@@ -3284,11 +3612,12 @@ static const struct switch2_ctlr_button_mapping ns2_procon_unified_mappings[] =
+ 	{ /* sentinel */ },
+ };
+ 
++/* B is to the left of the large A button, X is to its right, and Y is above */
+ static const struct switch2_ctlr_button_mapping ns2_gccon_mappings[] = {
+ 	{ BTN_SOUTH,	0, NS2_BTNR_A,		},
+-	{ BTN_EAST,	0, NS2_BTNR_B,		},
+-	{ BTN_NORTH,	0, NS2_BTNR_X,		},
+-	{ BTN_WEST,	0, NS2_BTNR_Y,		},
++	{ BTN_WEST,	0, NS2_BTNR_B,		},
++	{ BTN_EAST,	0, NS2_BTNR_X,		},
++	{ BTN_NORTH,	0, NS2_BTNR_Y,		},
+ 	{ BTN_TL2,	1, NS2_BTNL_L,		},
+ 	{ BTN_TR2,	0, NS2_BTNR_R,		},
+ 	{ BTN_TL,	1, NS2_BTNL_ZL,		},
+@@ -3303,9 +3632,9 @@ static const struct switch2_ctlr_button_mapping ns2_gccon_mappings[] = {
+ 
+ static const struct switch2_ctlr_button_mapping ns2_gccon_unified_mappings[] = {
+ 	{ BTN_SOUTH,	0, NS2_BTN_U1_A,	},
+-	{ BTN_EAST,	0, NS2_BTN_U1_B,	},
+-	{ BTN_NORTH,	0, NS2_BTN_U1_X,	},
+-	{ BTN_WEST,	0, NS2_BTN_U1_Y,	},
++	{ BTN_WEST,	0, NS2_BTN_U1_B,	},
++	{ BTN_EAST,	0, NS2_BTN_U1_X,	},
++	{ BTN_NORTH,	0, NS2_BTN_U1_Y,	},
+ 	{ BTN_TL2,	2, NS2_BTN_U3_L,	},
+ 	{ BTN_TR2,	0, NS2_BTN_U1_R,	},
+ 	{ BTN_TL,	2, NS2_BTN_U3_ZL	},
+@@ -3378,18 +3707,23 @@ static struct switch2_controller *switch2_get_controller(const char *phys)
+ static void switch2_controller_put(struct switch2_controller *ns2)
+ {
+ 	struct input_dev *input;
++	struct input_dev *imu;
+ 
+ 	mutex_lock(&ns2->lock);
+ 	rcu_read_lock();
+ 	input = rcu_dereference(ns2->input);
++	imu = rcu_dereference(ns2->imu_input);
+ 	rcu_read_unlock();
+ 
+ 	rcu_assign_pointer(ns2->input, NULL);
++	rcu_assign_pointer(ns2->imu_input, NULL);
+ 	synchronize_rcu();
+ 
+ 	ns2->init_step = 0;
+ 	mutex_unlock(&ns2->lock);
+ 
++	if (imu)
++		input_unregister_device(imu);
+ 	if (input)
+ 		input_unregister_device(input);
+ }
+@@ -3415,6 +3749,69 @@ static void switch2_encode_rumble(struct switch2_hd_rumble *rumble, uint8_t buff
+ 	buffer[4] = rumble->lo_amp >> 2;
+ }
+ 
++static uint32_t switch2_rumble_apply_curve(const struct switch2_rumble_curve *curve, uint32_t amp)
++{
++	const uint32_t *input = switch2_rumble_curve_input;
++	int i = 1;
++
++	if (amp <= curve->min)
++		return 0;
++
++	while (i < ARRAY_SIZE(switch2_rumble_curve_input) - 1 && amp > input[i])
++		i++;
++
++	return curve->amp[i - 1] + mul_u64_u32_div(amp - input[i - 1],
++		curve->amp[i] - curve->amp[i - 1], input[i] - input[i - 1]);
++}
++
++/*
++ * Limit the amplitudes the same way that consoles do. The limits apply to each
++ * frequency as well as to both combined, since they drive the same actuator.
++ * They also depend on the previous frame, so this must be called exactly once
++ * for each one.
++ */
++static void switch2_next_hd_rumble(struct switch2_hd_rumble_state *state,
++	const struct switch2_rumble_limits *limits, struct switch2_hd_rumble *frame)
++{
++	uint32_t hi = mul_u64_u32_div(state->weak, RUMBLE_ONE, U16_MAX);
++	uint32_t lo = mul_u64_u32_div(state->strong, RUMBLE_ONE, U16_MAX);
++	uint32_t hi_max, lo_max, sum;
++
++	if (limits->boost_lo && state->prev_lo < RUMBLE_START && lo >= RUMBLE_START)
++		lo = lo * 6 / 5;
++
++	sum = max(hi + lo, RUMBLE_ONE);
++	hi = mul_u64_u32_div(hi, RUMBLE_SUM_MAX, sum);
++	lo = mul_u64_u32_div(lo, RUMBLE_SUM_MAX, sum);
++
++	sum = max(hi + lo, RUMBLE_SUM_MIN);
++	hi_max = mul_u64_u32_div(hi, RUMBLE_SUM_MAX, sum);
++	lo_max = mul_u64_u32_div(lo, RUMBLE_SUM_MAX, sum);
++	hi = min(hi_max, switch2_rumble_apply_curve(&limits->hi, hi));
++	lo = min(lo_max, switch2_rumble_apply_curve(&limits->lo, lo));
++
++	if (!hi && lo)
++		hi = RUMBLE_KEEPALIVE;
++	else if (hi && !lo)
++		lo = RUMBLE_KEEPALIVE;
++
++	sum = max(hi + lo, RUMBLE_SUM_MIN);
++	hi_max = mul_u64_u32_div(hi, limits->hi.amp[3], sum);
++	lo_max = mul_u64_u32_div(lo, limits->lo.amp[3], sum);
++	if (state->prev_hi)
++		hi = min(hi, hi_max);
++	if (state->prev_lo)
++		lo = min(lo, lo_max);
++
++	state->prev_hi = hi;
++	state->prev_lo = lo;
++
++	frame->hi_freq = RUMBLE_HI_FREQ;
++	frame->lo_freq = RUMBLE_LO_FREQ;
++	frame->hi_amp = DIV_ROUND_CLOSEST_ULL((uint64_t)hi * RUMBLE_AMP_MAX, RUMBLE_ONE);
++	frame->lo_amp = DIV_ROUND_CLOSEST_ULL((uint64_t)lo * RUMBLE_AMP_MAX, RUMBLE_ONE);
++}
++
+ static int switch2_play_effect(struct input_dev *dev, void *data, struct ff_effect *effect)
+ {
+ 	struct switch2_controller *ns2 = input_get_drvdata(dev);
+@@ -3428,13 +3825,22 @@ static int switch2_play_effect(struct input_dev *dev, void *data, struct ff_effe
+ 
+ 	spin_lock_irqsave(&ns2->rumble_lock, flags);
+ 	if (ns2->ctlr_type == NS2_CTLR_TYPE_GC) {
++		/*
++		 * Consoles alternate between off and on frames for full
++		 * rumble, so the motor should be on at most half of the time.
++		 */
+ 		ns2->rumble.sd.amplitude = max(effect->u.rumble.strong_magnitude,
+-			(uint16_t) (effect->u.rumble.weak_magnitude >> 1));
++			(uint16_t) (effect->u.rumble.weak_magnitude >> 1)) >> 1;
++	} else if (ns2->ctlr_type == NS2_CTLR_TYPE_PRO) {
++		/*
++		 * Each actuator has its own limit, so using a different one for
++		 * each magnitude lets both of them be at full strength at once.
++		 */
++		ns2->rumble.hd[0].strong = effect->u.rumble.strong_magnitude;
++		ns2->rumble.hd[1].weak = effect->u.rumble.weak_magnitude;
+ 	} else {
+-		ns2->rumble.hd.hi_freq = RUMBLE_HI_FREQ;
+-		ns2->rumble.hd.lo_freq = RUMBLE_LO_FREQ;
+-		ns2->rumble.hd.hi_amp = effect->u.rumble.weak_magnitude * RUMBLE_MAX >> 16;
+-		ns2->rumble.hd.lo_amp = effect->u.rumble.strong_magnitude * RUMBLE_MAX >> 16;
++		ns2->rumble.hd[0].weak = effect->u.rumble.weak_magnitude;
++		ns2->rumble.hd[0].strong = effect->u.rumble.strong_magnitude;
+ 	}
+ 	spin_unlock_irqrestore(&ns2->rumble_lock, flags);
+ 
+@@ -3447,6 +3853,7 @@ static void switch2_rumble_work(struct work_struct *work)
+ {
+ 	struct switch2_controller *ns2 = container_of(to_delayed_work(work),
+ 						      struct switch2_controller, rumble_work);
++	struct switch2_hd_rumble frame;
+ 	unsigned long flags;
+ 	bool active;
+ 	int ret = 0;
+@@ -3469,19 +3876,28 @@ static void switch2_rumble_work(struct work_struct *work)
+ 			}
+ 			active = true;
+ 		}
++	} else if (ns2->ctlr_type == NS2_CTLR_TYPE_PRO) {
++		/*
++		 * The Pro Controller contains separate LRAs on each side that
++		 * can be controlled individually.
++		 */
++		ns2->rumble_buffer[0] = 2;
++		switch2_next_hd_rumble(&ns2->rumble.hd[0], &switch2_procon_rumble_limits,
++			&frame);
++		switch2_encode_rumble(&frame, &ns2->rumble_buffer[0x2]);
++		active = frame.hi_amp || frame.lo_amp;
++
++		ns2->rumble_buffer[0x11] = 0x50 | ns2->rumble_seq;
++		switch2_next_hd_rumble(&ns2->rumble.hd[1], &switch2_procon_rumble_limits,
++			&frame);
++		switch2_encode_rumble(&frame, &ns2->rumble_buffer[0x12]);
++		active |= frame.hi_amp || frame.lo_amp;
+ 	} else {
+ 		ns2->rumble_buffer[0] = 1;
+-		switch2_encode_rumble(&ns2->rumble.hd, &ns2->rumble_buffer[0x2]);
+-		active = ns2->rumble.hd.hi_amp || ns2->rumble.hd.lo_amp;
+-		if (ns2->ctlr_type == NS2_CTLR_TYPE_PRO) {
+-			/*
+-			 * The Pro Controller contains separate LRAs on each
+-			 * side that can be controlled individually.
+-			 */
+-			ns2->rumble_buffer[0] = 2;
+-			ns2->rumble_buffer[0x11] = 0x50 | ns2->rumble_seq;
+-			switch2_encode_rumble(&ns2->rumble.hd, &ns2->rumble_buffer[0x12]);
+-		}
++		switch2_next_hd_rumble(&ns2->rumble.hd[0], &switch2_joycon_rumble_limits,
++			&frame);
++		switch2_encode_rumble(&frame, &ns2->rumble_buffer[0x2]);
++		active = frame.hi_amp || frame.lo_amp;
+ 	}
+ 	ns2->rumble_seq = (ns2->rumble_seq + 1) & 0xF;
+ 	spin_unlock_irqrestore(&ns2->rumble_lock, flags);
+@@ -3581,6 +3997,189 @@ static void switch2_input_deref(struct input_dev *input)
+ 	kref_put(&ns2->refcount, switch2_kref_put);
+ }
+ 
++static const struct nintendo_stick_model *switch2_default_stick_model(
++	struct switch2_controller *ns2, int index)
++{
++#define NS2_AXIS_MODEL(min, max, min_stroke, full_ratio) {	\
++	.center_min = (min),					\
++	.center_max = (max),					\
++	.stroke = { (min_stroke), (min_stroke) },		\
++	.ratio = { (full_ratio), (full_ratio) },		\
++}
++#define NS2_STICK_MODEL(dz, ...) {				\
++	.x = NS2_AXIS_MODEL(__VA_ARGS__),			\
++	.y = NS2_AXIS_MODEL(__VA_ARGS__),			\
++	.deadzone = (dz),					\
++}
++	static const struct nintendo_stick_model joycon =
++		NS2_STICK_MODEL(147, 1363, 2732, 724, 3482);
++	static const struct nintendo_stick_model procon =
++		NS2_STICK_MODEL(120, 1621, 2477, 1290, 3482);
++	static const struct nintendo_stick_model gccon[2] = {
++		NS2_STICK_MODEL(160, 1720, 2375, 958, 4095),
++		NS2_STICK_MODEL(160, 1720, 2375, 792, 4095),
++	};
++#undef NS2_STICK_MODEL
++#undef NS2_AXIS_MODEL
++
++	if (switch2_ctlr_is_joycon(ns2->ctlr_type))
++		return &joycon;
++	if (ns2->ctlr_type == NS2_CTLR_TYPE_GC)
++		return &gccon[index];
++	return &procon;
++}
++
++static bool switch2_stick_model_is_valid(const struct nintendo_stick_model *model)
++{
++	return model->x.center_min < model->x.center_max &&
++		model->y.center_min < model->y.center_max &&
++		model->x.ratio[0] && model->x.ratio[1] && model->y.ratio[1] &&
++		model->x.stroke[0] > model->deadzone &&
++		model->x.stroke[1] > model->deadzone &&
++		model->y.stroke[0] > model->deadzone &&
++		model->y.stroke[1] > model->deadzone;
++}
++
++static bool switch2_axis_calib_is_valid(const struct switch2_axis_calibration *calib,
++	const struct nintendo_axis_model *model)
++{
++	return calib->neutral > model->center_min && calib->neutral < model->center_max &&
++		calib->positive > model->stroke[0] &&
++		calib->positive < NINTENDO_STICK_RATIO_ONE - model->center_min &&
++		calib->negative > model->stroke[1] &&
++		calib->negative < model->center_max;
++}
++
++static bool switch2_apply_stick_calib(struct nintendo_stick *stick,
++	const struct switch2_stick_calibration *calib,
++	const struct nintendo_stick_model *model)
++{
++	if (!switch2_axis_calib_is_valid(&calib->x, &model->x) ||
++	    !switch2_axis_calib_is_valid(&calib->y, &model->y))
++		return false;
++
++	stick->center_x = calib->x.neutral;
++	stick->center_y = calib->y.neutral;
++	stick->range_x[0] = nintendo_stick_scale_range(calib->x.positive, model->x.ratio[0]);
++	stick->range_x[1] = nintendo_stick_scale_range(calib->x.negative, model->x.ratio[1]);
++	stick->range_y[0] = nintendo_stick_scale_range(calib->y.positive, model->y.ratio[0]);
++	stick->range_y[1] = nintendo_stick_scale_range(calib->y.negative, model->y.ratio[1]);
++
++	return nintendo_stick_is_valid(stick);
++}
++
++static void switch2_setup_stick(struct switch2_controller *ns2, int index)
++{
++	const struct nintendo_stick_model *model = &ns2->stick_model[index];
++	struct nintendo_stick *stick = &ns2->sticks[index];
++	int i;
++
++	if (!switch2_stick_model_is_valid(model)) {
++		hid_dbg(ns2->hdev, "Using default model for stick %i\n", index);
++		model = switch2_default_stick_model(ns2, index);
++	}
++
++	stick->deadzone = model->deadzone;
++	stick->axial_deadzone = ns2->ctlr_type == NS2_CTLR_TYPE_GC;
++	stick->needs_center = false;
++
++	if (!switch2_apply_stick_calib(stick, &ns2->user_calib[index], model) &&
++	    !switch2_apply_stick_calib(stick, &ns2->factory_calib[index], model)) {
++		hid_warn(ns2->hdev,
++			"No valid calibration for stick %i, assuming it's centered\n", index);
++		stick->needs_center = true;
++		for (i = 0; i < 2; i++) {
++			stick->range_x[i] = model->x.stroke[i];
++			stick->range_y[i] = model->y.stroke[i];
++		}
++		stick->deadzone = model->deadzone * 2;
++	}
++
++	if (ns2->ctlr_type == NS2_CTLR_TYPE_GC) {
++		uint16_t range = index ? NS2_GC_SECONDARY_RANGE : NS2_GC_PRIMARY_RANGE;
++
++		for (i = 0; i < 2; i++) {
++			stick->range_x[i] = range;
++			stick->range_y[i] = range;
++		}
++	}
++
++	/* This is only possible if the model is valid but implausible */
++	if (!nintendo_stick_is_valid(stick))
++		stick->deadzone = switch2_default_stick_model(ns2, index)->deadzone;
++	if (!nintendo_stick_is_valid(stick))
++		stick->deadzone = 0;
++
++	hid_dbg(ns2->hdev, "Stick %i: center %u,%u x +%u -%u y +%u -%u deadzone %u\n",
++		index, stick->center_x, stick->center_y,
++		stick->range_x[0], stick->range_x[1],
++		stick->range_y[0], stick->range_y[1], stick->deadzone);
++}
++
++/* Returns the raw range in terms of the output resolution, multiplied by 2^8 */
++static int32_t switch2_accel_full_scale(uint32_t range)
++{
++	return div_u64((uint64_t)range * NS2_IMU_ACCEL_RES_PER_G * 100000,
++		NS2_STANDARD_GRAVITY_X100000) >> 8;
++}
++
++static int32_t switch2_gyro_output(int64_t speed)
++{
++	return clamp_t(int64_t, div_s64(speed * NS2_IMU_GYRO_RES_PER_RAD, NS2_GYRO_ONE),
++		-S32_MAX, S32_MAX);
++}
++
++static int switch2_init_imu(struct switch2_controller *ns2)
++{
++	static const unsigned int accel_axes[] = { ABS_X, ABS_Y, ABS_Z };
++	static const unsigned int gyro_axes[] = { ABS_RX, ABS_RY, ABS_RZ };
++	struct hid_device *hdev = ns2->hdev;
++	struct input_dev *imu;
++	int32_t accel_max;
++	int32_t gyro_max;
++	int ret;
++	int i;
++
++	imu = input_allocate_device();
++	if (!imu)
++		return -ENOMEM;
++
++	snprintf(ns2->imu_name, sizeof(ns2->imu_name), "%s (IMU)", ns2->name);
++	input_set_drvdata(imu, ns2);
++	imu->open = switch2_input_ref;
++	imu->close = switch2_input_deref;
++	imu->dev.parent = &hdev->dev;
++	imu->id.bustype = hdev->bus;
++	imu->id.vendor = hdev->vendor;
++	imu->id.product = hdev->product;
++	imu->id.version = hdev->version;
++	imu->uniq = ns2->serial;
++	imu->name = ns2->imu_name;
++	imu->phys = hdev->phys;
++
++	accel_max = switch2_accel_full_scale(ns2->imu.accel_range[0]) >> 8;
++	gyro_max = switch2_gyro_output(ns2->imu.gyro_range[0]);
++	for (i = 0; i < 3; i++) {
++		input_set_abs_params(imu, accel_axes[i], -accel_max, accel_max, 0, 0);
++		input_abs_set_res(imu, accel_axes[i], NS2_IMU_ACCEL_RES_PER_G);
++		input_set_abs_params(imu, gyro_axes[i], -gyro_max, gyro_max, 0, 0);
++		input_abs_set_res(imu, gyro_axes[i], NS2_IMU_GYRO_RES_PER_DPS);
++	}
++
++	input_set_capability(imu, EV_MSC, MSC_TIMESTAMP);
++	__set_bit(INPUT_PROP_ACCELEROMETER, imu->propbit);
++
++	ret = input_register_device(imu);
++	if (ret < 0) {
++		input_free_device(imu);
++		return ret;
++	}
++
++	rcu_assign_pointer(ns2->imu_input, imu);
++
++	return 0;
++}
++
+ static int switch2_init_input(struct switch2_controller *ns2)
+ {
+ 	struct input_dev *input;
+@@ -3598,6 +4197,10 @@ static int switch2_init_input(struct switch2_controller *ns2)
+ 		return 0;
+ 	}
+ 
++	switch2_setup_stick(ns2, 0);
++	if (!switch2_ctlr_is_joycon(ns2->ctlr_type))
++		switch2_setup_stick(ns2, 1);
++
+ 	input = input_allocate_device();
+ 	if (!input)
+ 		return -ENOMEM;
+@@ -3616,31 +4219,31 @@ static int switch2_init_input(struct switch2_controller *ns2)
+ 
+ 	switch (ns2->ctlr_type) {
+ 	case NS2_CTLR_TYPE_JCL:
+-		input_set_abs_params(input, ABS_X, NS2_AXIS_MIN, NS2_AXIS_MAX, 32, 128);
+-		input_set_abs_params(input, ABS_Y, NS2_AXIS_MIN, NS2_AXIS_MAX, 32, 128);
++		input_set_abs_params(input, ABS_X, NS2_AXIS_MIN, NS2_AXIS_MAX, 0, 0);
++		input_set_abs_params(input, ABS_Y, NS2_AXIS_MIN, NS2_AXIS_MAX, 0, 0);
+ 		switch2_config_buttons(input, ns2_left_joycon_button_mappings);
+ 		break;
+ 	case NS2_CTLR_TYPE_JCR:
+-		input_set_abs_params(input, ABS_X, NS2_AXIS_MIN, NS2_AXIS_MAX, 32, 128);
+-		input_set_abs_params(input, ABS_Y, NS2_AXIS_MIN, NS2_AXIS_MAX, 32, 128);
++		input_set_abs_params(input, ABS_RX, NS2_AXIS_MIN, NS2_AXIS_MAX, 0, 0);
++		input_set_abs_params(input, ABS_RY, NS2_AXIS_MIN, NS2_AXIS_MAX, 0, 0);
+ 		switch2_config_buttons(input, ns2_right_joycon_button_mappings);
+ 		break;
+ 	case NS2_CTLR_TYPE_GC:
+-		input_set_abs_params(input, ABS_X, NS2_AXIS_MIN, NS2_AXIS_MAX, 32, 128);
+-		input_set_abs_params(input, ABS_Y, NS2_AXIS_MIN, NS2_AXIS_MAX, 32, 128);
+-		input_set_abs_params(input, ABS_RX, NS2_AXIS_MIN, NS2_AXIS_MAX, 32, 128);
+-		input_set_abs_params(input, ABS_RY, NS2_AXIS_MIN, NS2_AXIS_MAX, 32, 128);
+-		input_set_abs_params(input, ABS_Z, 0, NS2_TRIGGER_RANGE, 32, 128);
+-		input_set_abs_params(input, ABS_RZ, 0, NS2_TRIGGER_RANGE, 32, 128);
++		input_set_abs_params(input, ABS_X, NS2_AXIS_MIN, NS2_AXIS_MAX, 0, 0);
++		input_set_abs_params(input, ABS_Y, NS2_AXIS_MIN, NS2_AXIS_MAX, 0, 0);
++		input_set_abs_params(input, ABS_RX, NS2_AXIS_MIN, NS2_AXIS_MAX, 0, 0);
++		input_set_abs_params(input, ABS_RY, NS2_AXIS_MIN, NS2_AXIS_MAX, 0, 0);
++		input_set_abs_params(input, ABS_Z, 0, NS2_TRIGGER_RANGE, 0, 0);
++		input_set_abs_params(input, ABS_RZ, 0, NS2_TRIGGER_RANGE, 0, 0);
+ 		input_set_abs_params(input, ABS_HAT0X, -1, 1, 0, 0);
+ 		input_set_abs_params(input, ABS_HAT0Y, -1, 1, 0, 0);
+ 		switch2_config_buttons(input, ns2_gccon_mappings);
+ 		break;
+ 	case NS2_CTLR_TYPE_PRO:
+-		input_set_abs_params(input, ABS_X, NS2_AXIS_MIN, NS2_AXIS_MAX, 32, 128);
+-		input_set_abs_params(input, ABS_Y, NS2_AXIS_MIN, NS2_AXIS_MAX, 32, 128);
+-		input_set_abs_params(input, ABS_RX, NS2_AXIS_MIN, NS2_AXIS_MAX, 32, 128);
+-		input_set_abs_params(input, ABS_RY, NS2_AXIS_MIN, NS2_AXIS_MAX, 32, 128);
++		input_set_abs_params(input, ABS_X, NS2_AXIS_MIN, NS2_AXIS_MAX, 0, 0);
++		input_set_abs_params(input, ABS_Y, NS2_AXIS_MIN, NS2_AXIS_MAX, 0, 0);
++		input_set_abs_params(input, ABS_RX, NS2_AXIS_MIN, NS2_AXIS_MAX, 0, 0);
++		input_set_abs_params(input, ABS_RY, NS2_AXIS_MIN, NS2_AXIS_MAX, 0, 0);
+ 		input_set_abs_params(input, ABS_HAT0X, -1, 1, 0, 0);
+ 		input_set_abs_params(input, ABS_HAT0Y, -1, 1, 0, 0);
+ 		switch2_config_buttons(input, ns2_procon_mappings);
+@@ -3662,6 +4265,9 @@ static int switch2_init_input(struct switch2_controller *ns2)
+ 		return ret;
+ 	}
+ 
++	/* This can outlive a controller, so it may be from another one */
++	memset(&ns2->rumble, 0, sizeof(ns2->rumble));
++
+ 	input_set_capability(input, EV_FF, FF_RUMBLE);
+ 	ret = input_ff_create_memless(input, NULL, switch2_play_effect);
+ 	if (ret) {
+@@ -3719,6 +4325,12 @@ static int switch2_init_input(struct switch2_controller *ns2)
+ 		}
+ 	}
+ 
++	if (ns2->imu.configured) {
++		ret = switch2_init_imu(ns2);
++		if (ret < 0)
++			hid_warn(hdev, "Failed to register IMU; ret=%d\n", ret);
++	}
++
+ 	rcu_assign_pointer(ns2->input, input);
+ 	synchronize_rcu();
+ 
+@@ -3756,6 +4368,148 @@ static bool switch2_parse_stick_calibration(struct switch2_stick_calibration *ca
+ 	return true;
+ }
+ 
++static void switch2_parse_stick_model(struct nintendo_stick_model *model, const uint8_t *data)
++{
++	uint16_t deadzone[4];
++	int i;
++
++	nintendo_unpack_pair(&data[1], &model->x.center_max, &model->y.center_max);
++	nintendo_unpack_pair(&data[4], &model->x.center_min, &model->y.center_min);
++	for (i = 0; i < 2; i++) {
++		nintendo_unpack_pair(&data[13 + i * 3], &deadzone[i * 2], &deadzone[i * 2 + 1]);
++		nintendo_unpack_pair(&data[19 + i * 3], &model->x.ratio[i], &model->y.ratio[i]);
++		nintendo_unpack_pair(&data[25 + i * 3], &model->x.stroke[i], &model->y.stroke[i]);
++	}
++	model->deadzone = max(max(deadzone[0], deadzone[1]), max(deadzone[2], deadzone[3]));
++}
++
++/*
++ * Convert a little-endian single-precision float to an integer multiplied by
++ * scale, without using the FPU. Returns false if the result isn't finite or
++ * doesn't fit.
++ */
++static bool switch2_parse_float(const uint8_t *data, uint32_t scale, int32_t *out)
++{
++	uint32_t bits = get_unaligned_le32(data);
++	int exponent = (bits >> 23) & 0xFF;
++	uint64_t value;
++
++	if (exponent == 0xFF)
++		return false;
++
++	/* Values this small, including denormals, round to 0 at any scale */
++	if (exponent < 64) {
++		*out = 0;
++		return true;
++	}
++
++	/* Values this large don't fit, even with a scale of 1 */
++	if (exponent > 157)
++		return false;
++
++	value = (uint64_t)((bits & GENMASK(22, 0)) | BIT(23)) * scale;
++	if (exponent >= 150) {
++		value <<= exponent - 150;
++	} else {
++		/* This is at most 86, but shifting by 64 or more is undefined */
++		value >>= min(150 - exponent, 63);
++	}
++
++	if (value > S32_MAX)
++		return false;
++
++	*out = bits & BIT(31) ? -(int32_t)value : (int32_t)value;
++	return true;
++}
++
++static void switch2_setup_gyro_bias(struct switch2_controller *ns2)
++{
++	struct switch2_imu *imu = &ns2->imu;
++	bool rotated = false;
++	/* The axis that gravity was along when the calibration was done */
++	int down = 2;
++	int32_t accel_min = 8 * NS2_ACCEL_ONE;
++	int32_t accel_max = 12 * NS2_ACCEL_ONE;
++	int32_t accel[3];
++	int32_t bias[3];
++	int32_t temp;
++	int i;
++
++	memset(imu->gyro_bias, 0, sizeof(imu->gyro_bias));
++
++	if (!ns2->gyro_bias_valid || !ns2->accel_reference_valid)
++		return;
++
++	if (switch2_ctlr_is_joycon(ns2->ctlr_type)) {
++		rotated = ns2->hw_revision == NS2_HW_REVISION_ROTATED_IMU;
++		down = rotated ? 1 : 0;
++		accel_min = 9 * NS2_ACCEL_ONE;
++		accel_max = 11 * NS2_ACCEL_ONE;
++	}
++
++	if (!switch2_parse_float(ns2->gyro_bias_data, NS2_ACCEL_ONE, &temp) ||
++	    temp < 0 || temp > NS2_GYRO_BIAS_MAX_TEMP * NS2_ACCEL_ONE)
++		return;
++
++	for (i = 0; i < 3; i++) {
++		if (!switch2_parse_float(&ns2->gyro_bias_data[4 + i * 4], NS2_GYRO_ONE,
++					 &bias[i]) ||
++		    abs(bias[i]) > NS2_GYRO_MAX_BIAS)
++			return;
++
++		if (!switch2_parse_float(&ns2->accel_reference_data[12 + i * 4],
++					 NS2_ACCEL_ONE, &accel[i]))
++			return;
++
++		accel[i] = abs(accel[i]);
++		if (i == down ? accel[i] < accel_min || accel[i] > accel_max :
++				accel[i] > NS2_ACCEL_ONE)
++			return;
++	}
++
++	if (rotated) {
++		swap(bias[0], bias[1]);
++		bias[2] = -bias[2];
++	}
++
++	memcpy(imu->gyro_bias, bias, sizeof(bias));
++}
++
++static void switch2_parse_imu_config(struct switch2_controller *ns2, const uint8_t *data,
++	size_t length)
++{
++	struct switch2_imu *imu = &ns2->imu;
++	int32_t accel[2] = { 0, NS2_ACCEL_DFLT_FINE_RANGE };
++	int32_t gyro[2] = { 0, NS2_GYRO_DFLT_FINE_RANGE };
++	uint32_t rate;
++	int i;
++
++	memset(imu, 0, sizeof(*imu));
++
++	if (length < NS2_IMU_CONFIG_SIZE || !data[0])
++		return;
++
++	rate = get_unaligned_le32(&data[1]);
++	if (!in_range(rate, 1, USEC_PER_SEC))
++		return;
++
++	for (i = 0; i < (length < NS2_IMU_CONFIG_SIZE_FINE ? 1 : 2); i++) {
++		if (!switch2_parse_float(&data[13 + i * 8], NS2_ACCEL_ONE, &accel[i]) ||
++		    !switch2_parse_float(&data[17 + i * 8], NS2_GYRO_ONE, &gyro[i]))
++			return;
++	}
++
++	for (i = 0; i < 2; i++) {
++		if (accel[i] <= 0 || accel[i] > NS2_ACCEL_MAX_RANGE || gyro[i] <= 0)
++			return;
++		imu->accel_range[i] = accel[i];
++		imu->gyro_range[i] = gyro[i];
++	}
++
++	imu->period_us = USEC_PER_SEC / rate;
++	imu->configured = true;
++}
++
+ static void switch2_handle_flash_read(struct switch2_controller *ns2, uint8_t size,
+ 	uint32_t address, const uint8_t *data)
+ {
+@@ -3768,22 +4522,60 @@ static void switch2_handle_flash_read(struct switch2_controller *ns2, uint8_t si
+ 		memcpy(ns2->serial, data, size);
+ 		switch2_init_step_done(ns2, NS2_INIT_READ_SERIAL);
+ 		break;
++	case NS2_FLASH_ADDR_DEVICE_INFO:
++		if (size != NS2_FLASH_SIZE_DEVICE_INFO)
++			return;
++		ns2->hw_revision = get_unaligned_le16(&data[NS2_HW_REVISION_OFFSET]);
++		switch2_init_step_done(ns2, NS2_INIT_READ_DEVICE_INFO);
++		break;
++	case NS2_FLASH_ADDR_PRIMARY_MODEL:
++		if (size != NS2_FLASH_SIZE_STICK_MODEL)
++			return;
++		switch2_parse_stick_model(&ns2->stick_model[0], data);
++		switch2_init_step_done(ns2, NS2_INIT_READ_PRIMARY_MODEL);
++		break;
++	case NS2_FLASH_ADDR_SECONDARY_MODEL:
++		if (size != NS2_FLASH_SIZE_STICK_MODEL)
++			return;
++		switch2_parse_stick_model(&ns2->stick_model[1], data);
++		switch2_init_step_done(ns2, NS2_INIT_READ_SECONDARY_MODEL);
++		break;
++	case NS2_FLASH_ADDR_GYRO_BIAS:
++		if (size != NS2_FLASH_SIZE_GYRO_BIAS)
++			return;
++		memcpy(ns2->gyro_bias_data, data, size);
++		ns2->gyro_bias_valid = true;
++		switch2_init_step_done(ns2, NS2_INIT_READ_GYRO_BIAS);
++		break;
++	case NS2_FLASH_ADDR_ACCEL_REFERENCE:
++		if (size != NS2_FLASH_SIZE_ACCEL_REFERENCE)
++			return;
++		memcpy(ns2->accel_reference_data, data, size);
++		ns2->accel_reference_valid = true;
++		switch2_init_step_done(ns2, NS2_INIT_READ_ACCEL_REFERENCE);
++		break;
++	case NS2_FLASH_ADDR_RUMBLE_PARAMS:
++		if (size != NS2_FLASH_SIZE_RUMBLE_PARAMS)
++			return;
++		memcpy(ns2->rumble_params, data, sizeof(ns2->rumble_params));
++		switch2_init_step_done(ns2, NS2_INIT_READ_RUMBLE_PARAMS);
++		break;
+ 	case NS2_FLASH_ADDR_FACTORY_PRIMARY_CALIB:
+ 		if (size != NS2_FLASH_SIZE_FACTORY_AXIS_CALIB)
+ 			return;
+ 		switch2_init_step_done(ns2, NS2_INIT_READ_FACTORY_PRIMARY_CALIB);
+-		ok = switch2_parse_stick_calibration(&ns2->stick_calib[0], data);
++		ok = switch2_parse_stick_calibration(&ns2->factory_calib[0], data);
+ 		if (ns2->hdev) {
+ 			if (ok) {
+ 				hid_dbg(ns2->hdev, "Got factory primary stick calibration:\n");
+ 				hid_dbg(ns2->hdev, "Left max: %i, neutral: %i, right max: %i\n",
+-					ns2->stick_calib[0].x.negative,
+-					ns2->stick_calib[0].x.neutral,
+-					ns2->stick_calib[0].x.positive);
++					ns2->factory_calib[0].x.negative,
++					ns2->factory_calib[0].x.neutral,
++					ns2->factory_calib[0].x.positive);
+ 				hid_dbg(ns2->hdev, "Down max: %i, neutral: %i, up max: %i\n",
+-					ns2->stick_calib[0].y.negative,
+-					ns2->stick_calib[0].y.neutral,
+-					ns2->stick_calib[0].y.positive);
++					ns2->factory_calib[0].y.negative,
++					ns2->factory_calib[0].y.neutral,
++					ns2->factory_calib[0].y.positive);
+ 			} else {
+ 				hid_dbg(ns2->hdev, "Factory primary stick calibration not present\n");
+ 			}
+@@ -3793,18 +4585,18 @@ static void switch2_handle_flash_read(struct switch2_controller *ns2, uint8_t si
+ 		if (size != NS2_FLASH_SIZE_FACTORY_AXIS_CALIB)
+ 			return;
+ 		switch2_init_step_done(ns2, NS2_INIT_READ_FACTORY_SECONDARY_CALIB);
+-		ok = switch2_parse_stick_calibration(&ns2->stick_calib[1], data);
++		ok = switch2_parse_stick_calibration(&ns2->factory_calib[1], data);
+ 		if (ns2->hdev) {
+ 			if (ok) {
+ 				hid_dbg(ns2->hdev, "Got factory secondary stick calibration:\n");
+ 				hid_dbg(ns2->hdev, "Left max: %i, neutral: %i, right max: %i\n",
+-					ns2->stick_calib[1].x.negative,
+-					ns2->stick_calib[1].x.neutral,
+-					ns2->stick_calib[1].x.positive);
++					ns2->factory_calib[1].x.negative,
++					ns2->factory_calib[1].x.neutral,
++					ns2->factory_calib[1].x.positive);
+ 				hid_dbg(ns2->hdev, "Down max: %i, neutral: %i, up max: %i\n",
+-					ns2->stick_calib[1].y.negative,
+-					ns2->stick_calib[1].y.neutral,
+-					ns2->stick_calib[1].y.positive);
++					ns2->factory_calib[1].y.negative,
++					ns2->factory_calib[1].y.neutral,
++					ns2->factory_calib[1].y.positive);
+ 			} else {
+ 				hid_dbg(ns2->hdev, "Factory secondary stick calibration not present\n");
+ 			}
+@@ -3814,7 +4606,8 @@ static void switch2_handle_flash_read(struct switch2_controller *ns2, uint8_t si
+ 		if (size != NS2_FLASH_SIZE_FACTORY_TRIGGER_CALIB)
+ 			return;
+ 		switch2_init_step_done(ns2, NS2_INIT_READ_FACTORY_TRIGGER_CALIB);
+-		if (data[0] != 0xFF && data[1] != 0xFF) {
++		if (data[0] != 0xFF || data[1] != 0xFF) {
++			ns2->trigger_zero_valid = true;
+ 			ns2->lt_zero = data[0];
+ 			ns2->rt_zero = data[1];
+ 
+@@ -3837,18 +4630,18 @@ static void switch2_handle_flash_read(struct switch2_controller *ns2, uint8_t si
+ 			break;
+ 		}
+ 
+-		ok = switch2_parse_stick_calibration(&ns2->stick_calib[0], &data[2]);
++		ok = switch2_parse_stick_calibration(&ns2->user_calib[0], &data[2]);
+ 		if (ns2->hdev) {
+ 			if (ok) {
+ 				hid_dbg(ns2->hdev, "Got user primary stick calibration:\n");
+ 				hid_dbg(ns2->hdev, "Left max: %i, neutral: %i, right max: %i\n",
+-					ns2->stick_calib[0].x.negative,
+-					ns2->stick_calib[0].x.neutral,
+-					ns2->stick_calib[0].x.positive);
++					ns2->user_calib[0].x.negative,
++					ns2->user_calib[0].x.neutral,
++					ns2->user_calib[0].x.positive);
+ 				hid_dbg(ns2->hdev, "Down max: %i, neutral: %i, up max: %i\n",
+-					ns2->stick_calib[0].y.negative,
+-					ns2->stick_calib[0].y.neutral,
+-					ns2->stick_calib[0].y.positive);
++					ns2->user_calib[0].y.negative,
++					ns2->user_calib[0].y.neutral,
++					ns2->user_calib[0].y.positive);
+ 			} else {
+ 				hid_dbg(ns2->hdev, "No user primary stick calibration present\n");
+ 			}
+@@ -3864,18 +4657,18 @@ static void switch2_handle_flash_read(struct switch2_controller *ns2, uint8_t si
+ 			break;
+ 		}
+ 
+-		ok = switch2_parse_stick_calibration(&ns2->stick_calib[1], &data[2]);
++		ok = switch2_parse_stick_calibration(&ns2->user_calib[1], &data[2]);
+ 		if (ns2->hdev) {
+ 			if (ok) {
+ 				hid_dbg(ns2->hdev, "Got user secondary stick calibration:\n");
+ 				hid_dbg(ns2->hdev, "Left max: %i, neutral: %i, right max: %i\n",
+-					ns2->stick_calib[1].x.negative,
+-					ns2->stick_calib[1].x.neutral,
+-					ns2->stick_calib[1].x.positive);
++					ns2->user_calib[1].x.negative,
++					ns2->user_calib[1].x.neutral,
++					ns2->user_calib[1].x.positive);
+ 				hid_dbg(ns2->hdev, "Down max: %i, neutral: %i, up max: %i\n",
+-					ns2->stick_calib[1].y.negative,
+-					ns2->stick_calib[1].y.neutral,
+-					ns2->stick_calib[1].y.positive);
++					ns2->user_calib[1].y.negative,
++					ns2->user_calib[1].y.neutral,
++					ns2->user_calib[1].y.positive);
+ 			} else {
+ 				hid_dbg(ns2->hdev, "No user secondary stick calibration present\n");
+ 			}
+@@ -3893,40 +4686,422 @@ static void switch2_report_buttons(struct input_dev *input, const uint8_t *bytes
+ 		input_report_key(input, button->code, bytes[button->byte] & button->bit);
+ }
+ 
+-static void switch2_report_axis(struct input_dev *input, struct switch2_axis_calibration *calib,
+-	int axis, bool invert, int value)
++static void switch2_report_stick(struct input_dev *input, struct nintendo_stick *stick,
++	int abs_x, int abs_y, const uint8_t *data)
+ {
+-	if (calib && calib->neutral && calib->negative && calib->positive) {
+-		value -= calib->neutral;
+-		value *= NS2_AXIS_MAX + 1;
+-		if (value < 0)
+-			value /= calib->negative;
+-		else
+-			value /= calib->positive;
+-	} else {
+-		value = (value - 2048) * 16;
+-	}
++	uint16_t raw_x, raw_y;
++	int32_t x, y;
+ 
+-	if (invert)
+-		value = -value;
+-	input_report_abs(input, axis,
+-		clamp(value, NS2_AXIS_MIN, NS2_AXIS_MAX));
+-}
+-
+-static void switch2_report_stick(struct input_dev *input, struct switch2_stick_calibration *calib,
+-	int x, bool invert_x, int y, bool invert_y, const uint8_t *data)
+-{
+-	switch2_report_axis(input, &calib->x, x, invert_x, data[0] | ((data[1] & 0x0F) << 8));
+-	switch2_report_axis(input, &calib->y, y, invert_y, (data[1] >> 4) | (data[2] << 4));
++	nintendo_unpack_pair(data, &raw_x, &raw_y);
++	nintendo_stick_process(stick, raw_x, raw_y, &x, &y);
++	input_report_abs(input, abs_x, x);
++	input_report_abs(input, abs_y, -y);
+ }
+ 
+ static void switch2_report_trigger(struct input_dev *input, uint8_t zero, int abs, uint8_t data)
+ {
+-	int value = (NS2_TRIGGER_RANGE + 1) * (data - zero);
++	int value = data - zero - NS2_TRIGGER_DEADZONE;
+ 
+-	if (zero != 232)
+-		value /= (232 - zero);
+-	input_report_abs(input, abs, clamp(value, 0, NS2_TRIGGER_RANGE));
++	input_report_abs(input, abs, clamp(value * NS2_TRIGGER_RANGE / NS2_TRIGGER_TRAVEL,
++		0, NS2_TRIGGER_RANGE));
++}
++
++static void switch2_report_triggers(struct switch2_controller *ns2, struct input_dev *input,
++	const uint8_t *data)
++{
++	/* Without a calibration, consoles assume that the triggers start released */
++	if (!ns2->trigger_zero_valid) {
++		ns2->lt_zero = data[0];
++		ns2->rt_zero = data[1];
++		ns2->trigger_zero_valid = true;
++	}
++
++	switch2_report_trigger(input, ns2->lt_zero, ABS_Z, data[0]);
++	switch2_report_trigger(input, ns2->rt_zero, ABS_RZ, data[1]);
++}
++
++static int64_t switch2_rot_mul(int64_t a, int64_t b)
++{
++	return (a * b) >> NS2_ROT_SHIFT;
++}
++
++static void switch2_quat_normalize(struct switch2_quat *q)
++{
++	uint64_t sum = 0;
++	int64_t norm;
++	int i;
++
++	for (i = 0; i < 4; i++)
++		sum += q->v[i] * q->v[i];
++
++	norm = int_sqrt64(sum);
++	for (i = 0; i < 4; i++)
++		q->v[i] = div64_s64(q->v[i] * NS2_ROT_ONE, norm);
++}
++
++/* Multiply quaternions, with the products summed before losing any precision */
++static void switch2_quat_mul(struct switch2_quat *out, const struct switch2_quat *a,
++	const struct switch2_quat *b)
++{
++	const int64_t *p = a->v;
++	const int64_t *q = b->v;
++	struct switch2_quat result;
++	int i;
++
++	result.v[0] = p[3] * q[0] + p[0] * q[3] + p[1] * q[2] - p[2] * q[1];
++	result.v[1] = p[3] * q[1] + p[1] * q[3] + p[2] * q[0] - p[0] * q[2];
++	result.v[2] = p[3] * q[2] + p[2] * q[3] + p[0] * q[1] - p[1] * q[0];
++	result.v[3] = p[3] * q[3] - p[0] * q[0] - p[1] * q[1] - p[2] * q[2];
++
++	for (i = 0; i < 4; i++)
++		out->v[i] = result.v[i] >> NS2_ROT_SHIFT;
++}
++
++/* Get the rotation vector between two poses, relative to the first one */
++static void switch2_quat_delta(const struct switch2_quat *from, const struct switch2_quat *to,
++	int64_t rotation[3])
++{
++	struct switch2_quat delta = {
++		{ -from->v[0], -from->v[1], -from->v[2], from->v[3] }
++	};
++	int64_t sin_sq, scale;
++	int shift = 1;
++	int i;
++
++	switch2_quat_mul(&delta, &delta, to);
++	switch2_quat_normalize(&delta);
++
++	/* Both q and -q are the same rotation, so use the one that's shorter */
++	if (delta.v[3] < 0) {
++		for (i = 0; i < 4; i++)
++			delta.v[i] = -delta.v[i];
++	}
++
++	/* Halve the rotation until it's small enough for the series below */
++	for (;;) {
++		sin_sq = 0;
++		for (i = 0; i < 3; i++)
++			sin_sq += delta.v[i] * delta.v[i];
++		sin_sq >>= NS2_ROT_SHIFT;
++		if (sin_sq < NS2_ROT_ONE >> 8)
++			break;
++
++		delta.v[3] += NS2_ROT_ONE;
++		switch2_quat_normalize(&delta);
++		shift++;
++	}
++
++	/* asin(x) / x = 1 + x^2 / 6 + 3x^4 / 40 + 5x^6 / 112 */
++	scale = NS2_ROT_ONE * 3 / 40 + switch2_rot_mul(sin_sq, NS2_ROT_ONE * 5 / 112);
++	scale = NS2_ROT_ONE / 6 + switch2_rot_mul(sin_sq, scale);
++	scale = NS2_ROT_ONE + switch2_rot_mul(sin_sq, scale);
++
++	for (i = 0; i < 3; i++)
++		rotation[i] = switch2_rot_mul(delta.v[i], scale) * (1 << shift);
++}
++
++/* Rotate a pose by a rotation vector that's relative to it */
++static void switch2_quat_rotate(struct switch2_quat *pose, const int64_t rotation[3])
++{
++	struct switch2_quat delta;
++	int64_t angle_sq, max_angle = 0;
++	int64_t sin_scale, cos;
++	int shift = 1;
++	int i;
++
++	/* Use a small enough part of the rotation for the series below */
++	for (i = 0; i < 3; i++)
++		max_angle = max(max_angle, abs(rotation[i]));
++	while (max_angle >> shift >= NS2_ROT_ONE >> 4)
++		shift++;
++
++	angle_sq = 0;
++	for (i = 0; i < 3; i++) {
++		delta.v[i] = div_s64(rotation[i], 1 << shift);
++		angle_sq += delta.v[i] * delta.v[i];
++	}
++	angle_sq >>= NS2_ROT_SHIFT;
++
++	/* sin(x) / x = 1 - x^2 / 6 + x^4 / 120 */
++	sin_scale = NS2_ROT_ONE / 6 - switch2_rot_mul(angle_sq, NS2_ROT_ONE / 120);
++	sin_scale = NS2_ROT_ONE - switch2_rot_mul(angle_sq, sin_scale);
++
++	/* cos(x) = 1 - x^2 / 2 + x^4 / 24 - x^6 / 720 */
++	cos = NS2_ROT_ONE / 24 - switch2_rot_mul(angle_sq, NS2_ROT_ONE / 720);
++	cos = NS2_ROT_ONE / 2 - switch2_rot_mul(angle_sq, cos);
++	cos = NS2_ROT_ONE - switch2_rot_mul(angle_sq, cos);
++
++	for (i = 0; i < 3; i++)
++		delta.v[i] = switch2_rot_mul(delta.v[i], sin_scale);
++	delta.v[3] = cos;
++
++	/* Each squaring doubles the rotation. The first halving is intentional */
++	while (--shift) {
++		switch2_quat_normalize(&delta);
++		switch2_quat_mul(&delta, &delta, &delta);
++	}
++
++	switch2_quat_mul(pose, pose, &delta);
++	switch2_quat_normalize(pose);
++}
++
++struct switch2_imu_format {
++	uint8_t frames;
++	uint8_t gyro_bits[3];
++	uint8_t accel_bits[3];
++};
++
++/* The gyro bits of the first frame are for a pose instead */
++static const struct switch2_imu_format switch2_imu_formats[] = {
++	{ 1, { 32 }, { 32 } },
++	{ 2, { 24, 22 }, { 22, 22 } },
++	{ 3, { 22, 13, 14 }, { 14, 13, 14 } },
++	{ 3, { 22, 16, 16 }, { 14, 13, 14 } },
++};
++
++struct switch2_imu_packet {
++	const uint8_t *data;
++	unsigned int pos; /* in bits */
++	bool fine_accel;
++	bool fine_gyro;
++	uint32_t counter; /* at the end of the last decoded frame */
++	uint32_t gap; /* number of lost samples before the first frame */
++};
++
++static uint32_t switch2_imu_read(struct switch2_controller *ns2,
++	struct switch2_imu_packet *packet, unsigned int bits)
++{
++	uint32_t value = hid_field_extract(ns2->hdev, (uint8_t *)packet->data,
++		packet->pos, bits);
++
++	packet->pos += bits;
++	return value;
++}
++
++/*
++ * The pose is sent as the other three parts of the quaternion divided by the
++ * largest one, preceded by the index of the largest one and an unused bit.
++ */
++static void switch2_imu_read_pose(struct switch2_controller *ns2,
++	struct switch2_imu_packet *packet, unsigned int bits, struct switch2_quat *pose)
++{
++	unsigned int part_bits = (bits * 3 - 2) / 3;
++	unsigned int largest = switch2_imu_read(ns2, packet, 3) & 3;
++	int i;
++
++	/* An index of 0 means that W is the largest */
++	pose->v[(largest + 3) & 3] = NS2_ROT_ONE;
++	for (i = 0; i < 3; i++) {
++		uint64_t part = switch2_imu_read(ns2, packet, part_bits);
++
++		/* Values represent the middle of their range */
++		part = ((part * 2 + 1) << NS2_ROT_SHIFT) >> part_bits;
++		pose->v[(largest + i) & 3] = (int64_t)part - NS2_ROT_ONE;
++	}
++
++	switch2_quat_normalize(pose);
++}
++
++static void switch2_report_imu_sample(struct switch2_controller *ns2,
++	const int64_t speed[3], const int32_t accel[3], uint32_t counter)
++{
++	struct input_dev *input = rcu_dereference(ns2->imu_input);
++	const struct switch2_imu *imu = &ns2->imu;
++	int32_t gyro[3];
++	int i;
++
++	for (i = 0; i < 3; i++)
++		gyro[i] = switch2_gyro_output(speed[i] - imu->gyro_bias[i]);
++
++	/*
++	 * The controller's axes point right, toward the triggers, and up (out
++	 * of the buttons/sticks). Rotate them to match the original Switch
++	 * controllers, where X points toward the triggers and Y to the left.
++	 */
++	input_event(input, EV_MSC, MSC_TIMESTAMP, counter * imu->period_us);
++	input_report_abs(input, ABS_RX, gyro[1]);
++	input_report_abs(input, ABS_RY, -gyro[0]);
++	input_report_abs(input, ABS_RZ, gyro[2]);
++	input_report_abs(input, ABS_X, accel[1]);
++	input_report_abs(input, ABS_Y, -accel[0]);
++	input_report_abs(input, ABS_Z, accel[2]);
++	input_sync(input);
++}
++
++static void switch2_decode_imu_frame(struct switch2_controller *ns2,
++	struct switch2_imu_packet *packet, const struct switch2_imu_format *format,
++	int frame, uint32_t samples)
++{
++	struct switch2_imu *imu = &ns2->imu;
++	unsigned int gyro_bits = format->gyro_bits[frame];
++	unsigned int accel_bits = format->accel_bits[frame];
++	int64_t elapsed_us = (int64_t)samples * imu->period_us;
++	bool valid = true;
++	int64_t rotation[3];
++	int64_t speed[3] = { 0 };
++	int32_t accel[3];
++	int32_t full_scale;
++	int i;
++
++	if (frame == 0) {
++		struct switch2_quat pose;
++
++		elapsed_us += (int64_t)packet->gap * imu->period_us;
++		packet->counter += packet->gap;
++
++		switch2_imu_read_pose(ns2, packet, gyro_bits, &pose);
++		valid = imu->pose_valid;
++		if (valid) {
++			switch2_quat_delta(&imu->pose, &pose, rotation);
++			for (i = 0; i < 3; i++)
++				speed[i] = div64_s64(rotation[i] *
++					(USEC_PER_SEC >> (NS2_ROT_SHIFT - 24)), elapsed_us);
++		}
++		imu->pose = pose;
++		imu->pose_valid = true;
++	} else {
++		int64_t range = imu->gyro_range[packet->fine_gyro];
++
++		/* The range is never more than one full rotation per frame */
++		if (elapsed_us)
++			range = min(range, div64_s64((int64_t)NS2_GYRO_2PI * USEC_PER_SEC,
++				elapsed_us));
++
++		for (i = 0; i < 3; i++) {
++			int32_t raw = sign_extend32(switch2_imu_read(ns2, packet, gyro_bits),
++				gyro_bits - 1);
++
++			speed[i] = div_s64(range * raw, BIT(gyro_bits - 1) - 1);
++			rotation[i] = div_s64(speed[i] * elapsed_us,
++				USEC_PER_SEC >> (NS2_ROT_SHIFT - 24));
++		}
++
++		if (imu->pose_valid)
++			switch2_quat_rotate(&imu->pose, rotation);
++	}
++
++	full_scale = switch2_accel_full_scale(imu->accel_range[packet->fine_accel]);
++	for (i = 0; i < 3; i++) {
++		int64_t raw = sign_extend32(switch2_imu_read(ns2, packet, accel_bits),
++			accel_bits - 1);
++
++		accel[i] = div64_s64(raw * full_scale,
++			(int64_t)(BIT(accel_bits - 1) - 1) << 8);
++	}
++
++	packet->counter += samples;
++
++	/*
++	 * If any samples were lost, the speed is the average since the last
++	 * frame, so one event is enough to account for all of the rotation.
++	 */
++	if (valid && samples)
++		switch2_report_imu_sample(ns2, speed, accel, packet->counter);
++}
++
++/* Find how many of the samples that are left are part of the next frame */
++static uint32_t switch2_imu_frame_samples(uint32_t start, uint32_t end, uint32_t left,
++	uint32_t frames)
++{
++	uint32_t samples = DIV_ROUND_UP(left, frames);
++	uint32_t boundary;
++
++	/* Long frames only go up to a multiple of 16 samples */
++	if (left - samples >= 20) {
++		boundary = (end - 20) & ~15;
++		if (boundary >= start + samples)
++			samples = boundary - start -
++				16 * min((boundary - (start + samples)) >> 4, 15u);
++		else
++			samples = end - start - 19;
++	}
++
++	return min(samples, left);
++}
++
++static void switch2_report_imu(struct switch2_controller *ns2, const uint8_t *data)
++{
++	struct switch2_imu_packet packet = { .data = data, .pos = 32 };
++	const struct switch2_imu_format *format = &switch2_imu_formats[data[3] & 3];
++	uint32_t timestamp = get_unaligned_le16(data) & NS2_IMU_COUNTER_MASK;
++	uint32_t samples = get_unaligned_le16(&data[1]) >> 4;
++	int64_t now = ktime_to_us(ktime_get());
++	struct switch2_imu *imu = &ns2->imu;
++	bool reset = !imu->started;
++	int i;
++
++	if (!rcu_access_pointer(ns2->imu_input))
++		return;
++
++	if (imu->started) {
++		uint32_t elapsed = (timestamp - imu->counter) & NS2_IMU_COUNTER_MASK;
++
++		if (samples == NS2_IMU_SAMPLES_UNKNOWN) {
++			/* The counter wrapped, so use the time to find how often */
++			uint32_t wraps = 1;
++
++			if (now > imu->last_sample_us) {
++				uint32_t estimate = min_t(int64_t, U32_MAX,
++					div_u64(now - imu->last_sample_us, imu->period_us));
++
++				if (estimate > elapsed)
++					wraps = max((estimate - elapsed + 512) / 4096, 1u);
++			}
++			/* Limit the time, which would otherwise overflow */
++			samples = (min(wraps, 1024u) * 4096) | elapsed;
++		} else if (samples && elapsed < samples) {
++			reset = true;
++		} else if (samples && elapsed > samples) {
++			/* There can't be lost samples from before they were taken */
++			if ((int64_t)elapsed * imu->period_us >
++			    10 * (now - imu->last_sample_us))
++				reset = true;
++			else
++				packet.gap = elapsed - samples;
++		}
++	}
++
++	if (reset) {
++		imu->counter = ((imu->counter & ~NS2_IMU_COUNTER_MASK) | timestamp) - samples;
++		imu->last_sample_us = now - (int64_t)samples * imu->period_us;
++		imu->pose_valid = false;
++	}
++
++	if (((data[3] >> 2) & 3) == NS2_IMU_NO_OFFSET)
++		imu->synced = true;
++
++	packet.counter = imu->counter;
++	imu->counter += packet.gap + samples;
++	if (!imu->synced || !samples)
++		return;
++
++	imu->started = true;
++	imu->last_sample_us += (int64_t)(packet.gap + samples) * imu->period_us;
++	/* Follow the controller's clock without being affected by jitter */
++	imu->last_sample_us += div_s64(now - imu->last_sample_us, 64);
++
++	if (format->frames > 1) {
++		packet.fine_accel = switch2_imu_read(ns2, &packet, 1);
++		packet.fine_gyro = switch2_imu_read(ns2, &packet, 1);
++	}
++
++	for (i = 0; i < format->frames; i++) {
++		uint32_t count = switch2_imu_frame_samples(packet.counter, imu->counter,
++			samples, format->frames - i);
++
++		switch2_decode_imu_frame(ns2, &packet, format, i, count);
++		samples -= count;
++	}
++}
++
++static void switch2_check_status(struct switch2_controller *ns2, uint8_t status)
++{
++	bool high_temp = status & NS2_STATUS_HIGH_TEMP;
++
++	if (high_temp && !ns2->high_temp)
++		hid_warn_ratelimited(ns2->hdev,
++			"Controller reported a high temperature, rumble may be paused\n");
++	ns2->high_temp = high_temp;
+ }
+ 
+ static int switch2_event(struct hid_device *hdev, struct hid_report *report, uint8_t *raw_data,
+@@ -3954,14 +5129,12 @@ static int switch2_event(struct hid_device *hdev, struct hid_report *report, uin
+ 
+ 		switch (ns2->ctlr_type) {
+ 		case NS2_CTLR_TYPE_JCL:
+-			switch2_report_stick(input, &ns2->stick_calib[0],
+-				ABS_X, false, ABS_Y, true, &raw_data[11]);
++			switch2_report_stick(input, &ns2->sticks[0], ABS_X, ABS_Y, &raw_data[11]);
+ 			switch2_report_buttons(input, &raw_data[5],
+ 				ns2_left_joycon_button_unified_mappings);
+ 			break;
+ 		case NS2_CTLR_TYPE_JCR:
+-			switch2_report_stick(input, &ns2->stick_calib[0],
+-				ABS_X, false, ABS_Y, true, &raw_data[14]);
++			switch2_report_stick(input, &ns2->sticks[0], ABS_RX, ABS_RY, &raw_data[14]);
+ 			switch2_report_buttons(input, &raw_data[5],
+ 				ns2_right_joycon_button_unified_mappings);
+ 			break;
+@@ -3973,12 +5146,9 @@ static int switch2_event(struct hid_device *hdev, struct hid_report *report, uin
+ 				!!(raw_data[7] & NS2_BTN_U3_DOWN) -
+ 				!!(raw_data[7] & NS2_BTN_U3_UP));
+ 			switch2_report_buttons(input, &raw_data[5], ns2_gccon_unified_mappings);
+-			switch2_report_stick(input, &ns2->stick_calib[0],
+-				ABS_X, false, ABS_Y, true, &raw_data[11]);
+-			switch2_report_stick(input, &ns2->stick_calib[1],
+-				ABS_RX, false, ABS_RY, true, &raw_data[14]);
+-			switch2_report_trigger(input, ns2->lt_zero, ABS_Z, raw_data[0x3d]);
+-			switch2_report_trigger(input, ns2->rt_zero, ABS_RZ, raw_data[0x3e]);
++			switch2_report_stick(input, &ns2->sticks[0], ABS_X, ABS_Y, &raw_data[11]);
++			switch2_report_stick(input, &ns2->sticks[1], ABS_RX, ABS_RY, &raw_data[14]);
++			switch2_report_triggers(ns2, input, &raw_data[0x3d]);
+ 			break;
+ 		case NS2_CTLR_TYPE_PRO:
+ 			input_report_abs(input, ABS_HAT0X,
+@@ -3988,21 +5158,17 @@ static int switch2_event(struct hid_device *hdev, struct hid_report *report, uin
+ 				!!(raw_data[7] & NS2_BTN_U3_DOWN) -
+ 				!!(raw_data[7] & NS2_BTN_U3_UP));
+ 			switch2_report_buttons(input, &raw_data[5], ns2_procon_unified_mappings);
+-			switch2_report_stick(input, &ns2->stick_calib[0],
+-				ABS_X, false, ABS_Y, true, &raw_data[11]);
+-			switch2_report_stick(input, &ns2->stick_calib[1],
+-				ABS_RX, false, ABS_RY, true, &raw_data[14]);
++			switch2_report_stick(input, &ns2->sticks[0], ABS_X, ABS_Y, &raw_data[11]);
++			switch2_report_stick(input, &ns2->sticks[1], ABS_RX, ABS_RY, &raw_data[14]);
+ 			break;
+ 		}
+ 		break;
+ 	case NS2_REPORT_JCL:
+-		switch2_report_stick(input, &ns2->stick_calib[0], ABS_X, false,
+-			ABS_Y, true, &raw_data[6]);
++		switch2_report_stick(input, &ns2->sticks[0], ABS_X, ABS_Y, &raw_data[6]);
+ 		switch2_report_buttons(input, &raw_data[3], ns2_left_joycon_button_mappings);
+ 		break;
+ 	case NS2_REPORT_JCR:
+-		switch2_report_stick(input, &ns2->stick_calib[0], ABS_X, false,
+-			ABS_Y, true, &raw_data[6]);
++		switch2_report_stick(input, &ns2->sticks[0], ABS_RX, ABS_RY, &raw_data[6]);
+ 		switch2_report_buttons(input, &raw_data[3], ns2_right_joycon_button_mappings);
+ 		break;
+ 	case NS2_REPORT_GC:
+@@ -4013,12 +5179,9 @@ static int switch2_event(struct hid_device *hdev, struct hid_report *report, uin
+ 			!!(raw_data[4] & NS2_BTNL_DOWN) -
+ 			!!(raw_data[4] & NS2_BTNL_UP));
+ 		switch2_report_buttons(input, &raw_data[3], ns2_gccon_mappings);
+-		switch2_report_stick(input, &ns2->stick_calib[0], ABS_X, false,
+-			ABS_Y, true, &raw_data[6]);
+-		switch2_report_stick(input, &ns2->stick_calib[1], ABS_RX, false,
+-			ABS_RY, true, &raw_data[9]);
+-		switch2_report_trigger(input, ns2->lt_zero, ABS_Z, raw_data[13]);
+-		switch2_report_trigger(input, ns2->rt_zero, ABS_RZ, raw_data[14]);
++		switch2_report_stick(input, &ns2->sticks[0], ABS_X, ABS_Y, &raw_data[6]);
++		switch2_report_stick(input, &ns2->sticks[1], ABS_RX, ABS_RY, &raw_data[9]);
++		switch2_report_triggers(ns2, input, &raw_data[13]);
+ 		break;
+ 	case NS2_REPORT_PRO:
+ 		input_report_abs(input, ABS_HAT0X,
+@@ -4028,16 +5191,26 @@ static int switch2_event(struct hid_device *hdev, struct hid_report *report, uin
+ 			!!(raw_data[4] & NS2_BTNL_DOWN) -
+ 			!!(raw_data[4] & NS2_BTNL_UP));
+ 		switch2_report_buttons(input, &raw_data[3], ns2_procon_mappings);
+-		switch2_report_stick(input, &ns2->stick_calib[0], ABS_X, false,
+-			ABS_Y, true, &raw_data[6]);
+-		switch2_report_stick(input, &ns2->stick_calib[1], ABS_RX, false,
+-			ABS_RY, true, &raw_data[9]);
++		switch2_report_stick(input, &ns2->sticks[0], ABS_X, ABS_Y, &raw_data[6]);
++		switch2_report_stick(input, &ns2->sticks[1], ABS_RX, ABS_RY, &raw_data[9]);
+ 		break;
+ 	default:
+ 		return -EINVAL;
+ 	}
+ 
+ 	input_sync(input);
++
++	if (report->id != NS2_REPORT_UNIFIED) {
++		int offset = report->id == NS2_REPORT_JCR ? NS2_IMU_OFFSET_JCR : NS2_IMU_OFFSET;
++		bool is_joycon = report->id == NS2_REPORT_JCL || report->id == NS2_REPORT_JCR;
++
++		switch2_check_status(ns2,
++			raw_data[is_joycon ? NS2_STATUS_OFFSET_JC : NS2_STATUS_OFFSET]);
++
++		if (size > offset + NS2_IMU_DATA_SIZE && raw_data[offset])
++			switch2_report_imu(ns2, &raw_data[offset + 1]);
++	}
++
+ 	return 0;
+ }
+ 
+@@ -4086,6 +5259,43 @@ static int switch2_set_report_format(struct switch2_controller *ns2, enum switch
+ 		ns2->cfg);
+ }
+ 
++static int switch2_set_rumble_params(struct switch2_controller *ns2)
++{
++	/*
++	 * The first byte enables the controller's thermal protection for its
++	 * actuators. It must never be 0, since that could let them overheat.
++	 * The flash data is sent as zeros if it couldn't be read. Consoles use
++	 * the same values as these for everything else.
++	 */
++	uint8_t message[20] = { [0] = 1, [9] = 0x35, [11] = 0x46 };
++
++	memcpy(&message[1], ns2->rumble_params, sizeof(ns2->rumble_params));
++	return ns2->cfg->send_command(NS2_CMD_VIBRATE, NS2_SUBCMD_VIBRATE_SET_PARAMS,
++		message, sizeof(message), ns2->cfg);
++}
++
++static bool switch2_needs_imu_fifo_reset(struct switch2_controller *ns2)
++{
++	uint32_t version = (ns2->version.major << 16) | (ns2->version.minor << 8) |
++		ns2->version.patch;
++
++	if (ns2->imu_type != NS2_IMU_TYPE_FIFO_RESET)
++		return false;
++	if (switch2_ctlr_is_joycon(ns2->ctlr_type))
++		return version <= 0x010013;
++	return ns2->ctlr_type == NS2_CTLR_TYPE_PRO && version <= 0x010108;
++}
++
++/* Transfer data directly to or from the IMU, starting with a register address */
++static int switch2_imu_transfer(struct switch2_controller *ns2, uint8_t reg, uint8_t value,
++	uint8_t size)
++{
++	uint8_t message[11] = { NS2_FEATURE_IMU, 0, 0, 0, size, 2, 1, 0, reg, value };
++
++	return ns2->cfg->send_command(NS2_CMD_FEATSEL, NS2_SUBCMD_FEATSEL_TRANSFER,
++		message, 8 + size, ns2->cfg);
++}
++
+ int switch2_init_controller(struct switch2_controller *ns2)
+ {
+ 	if (ns2->init_step == NS2_INIT_DONE)
+@@ -4105,11 +5315,39 @@ int switch2_init_controller(struct switch2_controller *ns2)
+ 	ns2->init_retries++;
+ 	switch (ns2->init_step) {
+ 	case NS2_INIT_READ_SERIAL:
++		/*
++		 * This can outlive a controller if its input device is still
++		 * open, so it may have data from another one.
++		 */
++		memset(ns2->stick_model, 0, sizeof(ns2->stick_model));
++		memset(ns2->factory_calib, 0, sizeof(ns2->factory_calib));
++		memset(ns2->user_calib, 0, sizeof(ns2->user_calib));
++		memset(&ns2->imu, 0, sizeof(ns2->imu));
++		ns2->trigger_zero_valid = false;
++		ns2->high_temp = false;
++		ns2->hw_revision = 0;
++		memset(ns2->rumble_params, 0, sizeof(ns2->rumble_params));
++		ns2->gyro_bias_valid = false;
++		ns2->accel_reference_valid = false;
++		ns2->imu_type = 0;
+ 		return switch2_read_flash(ns2, NS2_FLASH_ADDR_SERIAL,
+ 			NS2_FLASH_SIZE_SERIAL);
+ 	case NS2_INIT_GET_FIRMWARE_INFO:
+ 		return ns2->cfg->send_command(NS2_CMD_FW_INFO, NS2_SUBCMD_FW_INFO_GET,
+ 			NULL, 0, ns2->cfg);
++	case NS2_INIT_READ_DEVICE_INFO:
++		return switch2_read_flash(ns2, NS2_FLASH_ADDR_DEVICE_INFO,
++			NS2_FLASH_SIZE_DEVICE_INFO);
++	case NS2_INIT_READ_PRIMARY_MODEL:
++		return switch2_read_flash(ns2, NS2_FLASH_ADDR_PRIMARY_MODEL,
++			NS2_FLASH_SIZE_STICK_MODEL);
++	case NS2_INIT_READ_SECONDARY_MODEL:
++		if (switch2_ctlr_is_joycon(ns2->ctlr_type)) {
++			switch2_init_step_done(ns2, ns2->init_step);
++			return switch2_init_controller(ns2);
++		}
++		return switch2_read_flash(ns2, NS2_FLASH_ADDR_SECONDARY_MODEL,
++			NS2_FLASH_SIZE_STICK_MODEL);
+ 	case NS2_INIT_READ_FACTORY_PRIMARY_CALIB:
+ 		return switch2_read_flash(ns2, NS2_FLASH_ADDR_FACTORY_PRIMARY_CALIB,
+ 			NS2_FLASH_SIZE_FACTORY_AXIS_CALIB);
+@@ -4137,20 +5375,46 @@ int switch2_init_controller(struct switch2_controller *ns2)
+ 		}
+ 		return switch2_read_flash(ns2, NS2_FLASH_ADDR_USER_SECONDARY_CALIB,
+ 			NS2_FLASH_SIZE_USER_AXIS_CALIB);
++	case NS2_INIT_READ_GYRO_BIAS:
++		return switch2_read_flash(ns2, NS2_FLASH_ADDR_GYRO_BIAS,
++			NS2_FLASH_SIZE_GYRO_BIAS);
++	case NS2_INIT_READ_ACCEL_REFERENCE:
++		return switch2_read_flash(ns2, NS2_FLASH_ADDR_ACCEL_REFERENCE,
++			NS2_FLASH_SIZE_ACCEL_REFERENCE);
++	case NS2_INIT_READ_RUMBLE_PARAMS:
++		return switch2_read_flash(ns2, NS2_FLASH_ADDR_RUMBLE_PARAMS,
++			NS2_FLASH_SIZE_RUMBLE_PARAMS);
+ 	case NS2_INIT_SET_FEATURE_MASK:
+ 		return ns2->cfg->send_command(NS2_CMD_FEATSEL, NS2_SUBCMD_FEATSEL_SET_MASK,
+ 			switch2_feature_mask, sizeof(switch2_feature_mask), ns2->cfg);
++	case NS2_INIT_GET_IMU_CONFIG:
++		return ns2->cfg->send_command(NS2_CMD_IMU, NS2_SUBCMD_IMU_GET_CONFIG,
++			NULL, 0, ns2->cfg);
++	case NS2_INIT_SET_RUMBLE_PARAMS:
++		return switch2_set_rumble_params(ns2);
++	case NS2_INIT_GET_IMU_INFO:
++		/* Rumble also appears to be unreliable without this */
++		return ns2->cfg->send_command(NS2_CMD_IMU, NS2_SUBCMD_IMU_GET_INFO,
++			NULL, 0, ns2->cfg);
++	case NS2_INIT_READ_IMU_FIFO_CTRL:
++		if (!switch2_needs_imu_fifo_reset(ns2)) {
++			ns2->init_retries = 0;
++			ns2->init_step = NS2_INIT_ENABLE_FEATURES;
++			return switch2_init_controller(ns2);
++		}
++		return switch2_imu_transfer(ns2, NS2_IMU_REG_FIFO_CTRL | NS2_IMU_REG_READ, 0, 2);
++	case NS2_INIT_STOP_IMU_FIFO:
++		return switch2_imu_transfer(ns2, NS2_IMU_REG_FIFO_CTRL,
++			ns2->imu_fifo_ctrl & ~NS2_IMU_FIFO_MODE_MASK, 2);
++	case NS2_INIT_READ_IMU_FIFO_STATUS:
++		return switch2_imu_transfer(ns2, NS2_IMU_REG_FIFO_STATUS | NS2_IMU_REG_READ, 0, 3);
++	case NS2_INIT_START_IMU_FIFO:
++		return switch2_imu_transfer(ns2, NS2_IMU_REG_FIFO_CTRL,
++			(ns2->imu_fifo_ctrl & ~NS2_IMU_FIFO_MODE_MASK) |
++			NS2_IMU_FIFO_CONTINUOUS, 2);
+ 	case NS2_INIT_ENABLE_FEATURES:
+ 		return switch2_features_enable(ns2, NS2_FEATURE_BUTTONS |
+-			NS2_FEATURE_ANALOG | NS2_FEATURE_RUMBLE);
+-	case NS2_INIT_ENABLE_RUMBLE:
+-		/*
+-		 * It is unclear what this packet is supposed to be for, but it
+-		 * appears to be needed for rumble to work reliably. The reply
+-		 * data indicates it might be a query of some sort, but we
+-		 * ignore the reply so long as it doesn't return an error.
+-		 */
+-		return ns2->cfg->send_command(0x11, 1, NULL, 0, ns2->cfg);
++			NS2_FEATURE_ANALOG | NS2_FEATURE_IMU | NS2_FEATURE_RUMBLE);
+ 	case NS2_INIT_GRIP_BUTTONS:
+ 		if (!switch2_ctlr_is_joycon(ns2->ctlr_type)) {
+ 			switch2_init_step_done(ns2, ns2->init_step);
+@@ -4174,8 +5438,10 @@ int switch2_init_controller(struct switch2_controller *ns2)
+ 			return switch2_init_controller(ns2);
+ 		}
+ 	case NS2_INIT_INPUT:
+-		if (ns2->hdev)
++		if (ns2->hdev) {
++			switch2_setup_gyro_bias(ns2);
+ 			return switch2_init_input(ns2);
++		}
+ 		break;
+ 	case NS2_INIT_SET_PLAYER_LEDS:
+ 		return switch2_set_player_id(ns2, ns2->player_id);
+@@ -4189,6 +5455,62 @@ int switch2_init_controller(struct switch2_controller *ns2)
+ 	return 0;
+ }
+ 
++static void switch2_handle_imu_transfer(struct switch2_controller *ns2,
++	const uint8_t *message, size_t length)
++{
++	switch (ns2->init_step) {
++	case NS2_INIT_READ_IMU_FIFO_CTRL:
++		if (length >= 10 && message[4] == 2) {
++			ns2->imu_fifo_ctrl = message[9];
++			switch2_init_step_done(ns2, NS2_INIT_READ_IMU_FIFO_CTRL);
++		} else {
++			/* Without the current value, it isn't safe to change it */
++			ns2->init_retries = 0;
++			ns2->init_step = NS2_INIT_ENABLE_FEATURES;
++		}
++		break;
++	case NS2_INIT_STOP_IMU_FIFO:
++	case NS2_INIT_READ_IMU_FIFO_STATUS:
++	case NS2_INIT_START_IMU_FIFO:
++		switch2_init_step_done(ns2, ns2->init_step);
++		break;
++	default:
++		break;
++	}
++}
++
++/*
++ * Third-party controllers may not implement everything, so don't give up on
++ * the controller if a command fails that there are usable defaults for.
++ */
++static bool switch2_init_step_is_optional(enum switch2_init_step step,
++	const struct switch2_cmd_header *header)
++{
++	switch (step) {
++	case NS2_INIT_READ_DEVICE_INFO:
++	case NS2_INIT_READ_PRIMARY_MODEL:
++	case NS2_INIT_READ_SECONDARY_MODEL:
++	case NS2_INIT_READ_GYRO_BIAS:
++	case NS2_INIT_READ_ACCEL_REFERENCE:
++	case NS2_INIT_READ_RUMBLE_PARAMS:
++		return header->command == NS2_CMD_FLASH &&
++			header->subcommand == NS2_SUBCMD_FLASH_READ;
++	case NS2_INIT_GET_IMU_CONFIG:
++		return header->command == NS2_CMD_IMU &&
++			header->subcommand == NS2_SUBCMD_IMU_GET_CONFIG;
++	case NS2_INIT_SET_RUMBLE_PARAMS:
++		return header->command == NS2_CMD_VIBRATE &&
++			header->subcommand == NS2_SUBCMD_VIBRATE_SET_PARAMS;
++	case NS2_INIT_STOP_IMU_FIFO:
++	case NS2_INIT_READ_IMU_FIFO_STATUS:
++	case NS2_INIT_START_IMU_FIFO:
++		return header->command == NS2_CMD_FEATSEL &&
++			header->subcommand == NS2_SUBCMD_FEATSEL_TRANSFER;
++	default:
++		return false;
++	}
++}
++
+ int switch2_receive_command(struct switch2_controller *ns2,
+ 	const uint8_t *message, size_t length)
+ {
+@@ -4207,6 +5529,12 @@ int switch2_receive_command(struct switch2_controller *ns2,
+ 		if (ns2->cfg)
+ 			dev_warn(ns2->cfg->dev, "Packet error %02x replying to command %x:%x",
+ 				header->flags, header->command, header->subcommand);
++		if (ns2->init_step == NS2_INIT_READ_IMU_FIFO_CTRL &&
++		    header->command == NS2_CMD_FEATSEL &&
++		    header->subcommand == NS2_SUBCMD_FEATSEL_TRANSFER)
++			switch2_handle_imu_transfer(ns2, NULL, 0);
++		else if (switch2_init_step_is_optional(ns2->init_step, header))
++			switch2_init_step_done(ns2, ns2->init_step);
+ 		ret = -EIO;
+ 		goto exit;
+ 	}
+@@ -4251,6 +5579,12 @@ int switch2_receive_command(struct switch2_controller *ns2,
+ 			switch2_init_step_done(ns2, NS2_INIT_SET_FEATURE_MASK);
+ 		else if (header->subcommand == NS2_SUBCMD_FEATSEL_ENABLE)
+ 			switch2_init_step_done(ns2, NS2_INIT_ENABLE_FEATURES);
++		else if (header->subcommand == NS2_SUBCMD_FEATSEL_TRANSFER)
++			switch2_handle_imu_transfer(ns2, message, length);
++		break;
++	case NS2_CMD_VIBRATE:
++		if (header->subcommand == NS2_SUBCMD_VIBRATE_SET_PARAMS)
++			switch2_init_step_done(ns2, NS2_INIT_SET_RUMBLE_PARAMS);
+ 		break;
+ 	case NS2_CMD_FW_INFO:
+ 		if (header->subcommand == NS2_SUBCMD_FW_INFO_GET) {
+@@ -4263,9 +5597,17 @@ int switch2_receive_command(struct switch2_controller *ns2,
+ 			switch2_init_step_done(ns2, NS2_INIT_GET_FIRMWARE_INFO);
+ 		}
+ 		break;
+-	case 0x11:
+-		if (header->subcommand == 1)
+-			switch2_init_step_done(ns2, NS2_INIT_ENABLE_RUMBLE);
++	case NS2_CMD_IMU:
++		if (header->subcommand == NS2_SUBCMD_IMU_GET_INFO) {
++			if (length >= 4)
++				ns2->imu_type = message[0];
++			switch2_init_step_done(ns2, NS2_INIT_GET_IMU_INFO);
++		} else if (header->subcommand == NS2_SUBCMD_IMU_GET_CONFIG) {
++			/* The config can't change once the input device exists */
++			if (ns2->init_step == NS2_INIT_GET_IMU_CONFIG)
++				switch2_parse_imu_config(ns2, message, length);
++			switch2_init_step_done(ns2, NS2_INIT_GET_IMU_CONFIG);
++		}
+ 		break;
+ 	default:
+ 		break;
+diff --git a/drivers/hid/hid-nintendo.h b/drivers/hid/hid-nintendo.h
+index 9bdef5fffa..0639af91b7 100644
+--- a/drivers/hid/hid-nintendo.h
++++ b/drivers/hid/hid-nintendo.h
+@@ -28,6 +28,7 @@ enum switch2_cmd {
+ 	NS2_CMD_FEATSEL = 0x0c,
+ 	NS2_CMD_FW_UPD = 0x0d,
+ 	NS2_CMD_FW_INFO = 0x10,
++	NS2_CMD_IMU = 0x11,
+ 	NS2_CMD_BT_PAIR = 0x15,
+ };
+ 
+-- 
+2.56.1
+
